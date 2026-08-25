@@ -1,0 +1,7 @@
+base_url: http://localhost:8080
+token: token
+tenant: tenant
+# Streamable HTTP (default for remote); use http-sse only for legacy MCP clients.
+transport: http
+host: localhost
+port: 3001

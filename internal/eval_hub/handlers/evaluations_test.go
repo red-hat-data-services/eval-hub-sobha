@@ -1,13 +1,25 @@
 package handlers_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/executioncontext"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/handlers"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/server"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
+	"github.com/eval-hub/eval-hub/internal/testhelpers"
 	"github.com/eval-hub/eval-hub/pkg/api"
 )
 
@@ -26,24 +38,32 @@ func (r *bodyRequest) BodyAsBytes() ([]byte, error) {
 
 type fakeStorage struct {
 	abstractions.Storage
-	lastStatusID      string
-	lastStatus        api.OverallState
-	job               *api.EvaluationJobResource
-	deleteID          string
-	providerConfigs   map[string]api.ProviderResource
-	collectionConfigs map[string]api.CollectionResource
+	lastStatusID        string
+	lastStatus          api.OverallState
+	job                 *api.EvaluationJobResource
+	deleteID            string
+	providerConfigs     map[string]api.ProviderResource
+	collectionConfigs   map[string]api.CollectionResource
+	updateResolvedSHAFn func(id string, benchmarkIndex int, sha string) error
 }
 
-func (f *fakeStorage) WithLogger(_ *slog.Logger) abstractions.Storage { return f }
-func (f *fakeStorage) WithContext(_ context.Context) abstractions.Storage {
-	return f
+func (f *fakeStorage) clone() *fakeStorage {
+	return &fakeStorage{
+		Storage:             f.Storage,
+		lastStatusID:        f.lastStatusID,
+		lastStatus:          f.lastStatus,
+		job:                 f.job,
+		deleteID:            f.deleteID,
+		providerConfigs:     f.providerConfigs,
+		collectionConfigs:   f.collectionConfigs,
+		updateResolvedSHAFn: f.updateResolvedSHAFn,
+	}
 }
-func (f *fakeStorage) WithTenant(_ api.Tenant) abstractions.Storage {
-	return f
-}
-func (f *fakeStorage) WithOwner(_ api.User) abstractions.Storage {
-	return f
-}
+
+func (f *fakeStorage) WithLogger(_ *slog.Logger) abstractions.Storage     { return f.clone() }
+func (f *fakeStorage) WithContext(_ context.Context) abstractions.Storage { return f.clone() }
+func (f *fakeStorage) WithTenant(_ api.Tenant) abstractions.Storage       { return f.clone() }
+func (f *fakeStorage) WithOwner(_ api.User) abstractions.Storage          { return f.clone() }
 
 func (f *fakeStorage) CreateEvaluationJob(_ *api.EvaluationJobResource) error {
 	return nil
@@ -67,14 +87,27 @@ func (f *fakeStorage) UpdateEvaluationJob(_ string, _ *api.StatusEvent) error {
 	return nil
 }
 
+func (f *fakeStorage) UpdateEvaluationJobResolvedSHA(id string, benchmarkIndex int, sha string) error {
+	if f.updateResolvedSHAFn != nil {
+		return f.updateResolvedSHAFn(id, benchmarkIndex, sha)
+	}
+	return nil
+}
+
 func (f *fakeStorage) DeleteEvaluationJob(id string) error {
 	f.deleteID = id
 	return nil
 }
 
 type fakeRuntime struct {
-	err    error
-	called bool
+	err                    error
+	validateHWErr          error
+	called                 bool
+	validateHWCalled       bool
+	validateHWBenchmarks   []api.EvaluationBenchmarkConfig
+	notifiedJob            *api.EvaluationJobResource
+	notifiedBenchmarkIndex int
+	notifiedState          api.State
 }
 
 func (r *fakeRuntime) WithLogger(_ *slog.Logger) abstractions.Runtime { return r }
@@ -84,7 +117,7 @@ func (r *fakeRuntime) WithContext(_ context.Context) abstractions.Runtime {
 func (r *fakeRuntime) Name() string { return "fake" }
 func (r *fakeRuntime) RunEvaluationJob(
 	_ *api.EvaluationJobResource,
-	_ []api.BenchmarkConfig,
+	_ []api.EvaluationBenchmarkConfig,
 	_ abstractions.RuntimeStorage,
 ) error {
 	r.called = true
@@ -93,6 +126,28 @@ func (r *fakeRuntime) RunEvaluationJob(
 func (r *fakeRuntime) DeleteEvaluationJobResources(_ *api.EvaluationJobResource) error {
 	r.called = true
 	return r.err
+}
+func (r *fakeRuntime) StreamEvaluationLogs(
+	_ *api.EvaluationJobResource,
+	_ []api.EvaluationBenchmarkConfig,
+	_ *int,
+	_ api.EvaluationLogOptions,
+	_ io.Writer,
+) error {
+	r.called = true
+	return r.err
+}
+func (r *fakeRuntime) ValidateHardwareProfiles(benchmarks []api.EvaluationBenchmarkConfig) error {
+	r.validateHWCalled = true
+	r.validateHWBenchmarks = benchmarks
+	return r.validateHWErr
+}
+func (r *fakeRuntime) NotifyJobPhaseTransition(_ context.Context, job *api.EvaluationJobResource, benchmarkIndex int, state api.State) {
+	r.notifiedJob = job
+	r.notifiedBenchmarkIndex = benchmarkIndex
+	r.notifiedState = state
+}
+func (r *fakeRuntime) NotifyThresholdViolation(_ context.Context, _ *api.EvaluationJobResource, _ int, _ string, _, _ float32) {
 }
 
 type listEvaluationsRequest struct {
@@ -137,7 +192,8 @@ func (s *listEvaluationsStorage) GetEvaluationJobs(_ *abstractions.QueryFilter) 
 
 type updateEvaluationStorage struct {
 	*fakeStorage
-	updateErr error
+	updateErr       error
+	lastStatusEvent *api.StatusEvent
 }
 
 func (s *updateEvaluationStorage) WithLogger(_ *slog.Logger) abstractions.Storage { return s }
@@ -147,25 +203,13 @@ func (s *updateEvaluationStorage) WithContext(_ context.Context) abstractions.St
 func (s *updateEvaluationStorage) WithTenant(_ api.Tenant) abstractions.Storage { return s }
 func (s *updateEvaluationStorage) WithOwner(_ api.User) abstractions.Storage    { return s }
 
-func (s *updateEvaluationStorage) UpdateEvaluationJob(_ string, _ *api.StatusEvent) error {
+func (s *updateEvaluationStorage) UpdateEvaluationJob(_ string, status *api.StatusEvent) error {
+	s.lastStatusEvent = status
 	return s.updateErr
 }
 
-type deleteRequest struct {
-	*MockRequest
-	queryValues map[string][]string
-	pathValues  map[string]string
-}
-
-func (r *deleteRequest) Query(key string) []string {
-	if values, ok := r.queryValues[key]; ok {
-		return values
-	}
-	return []string{}
-}
-
-func (r *deleteRequest) PathValue(name string) string {
-	return r.pathValues[name]
+func (s *updateEvaluationStorage) UpdateEvaluationJobResolvedSHA(id string, benchmarkIndex int, sha string) error {
+	return s.fakeStorage.UpdateEvaluationJobResolvedSHA(id, benchmarkIndex, sha)
 }
 
 func TestResolveProvider_FromMap(t *testing.T) {
@@ -196,22 +240,162 @@ func TestResolveProvider_NotFound(t *testing.T) {
 	}
 }
 
-func TestResolveBenchmarks_FromJobBenchmarks(t *testing.T) {
-	eval := &api.EvaluationJobResource{
-		Resource: api.EvaluationResource{Resource: api.Resource{ID: "job-1"}},
-		EvaluationJobConfig: api.EvaluationJobConfig{
-			Benchmarks: []api.BenchmarkConfig{
+func TestApplyHardwareConfigQueueDefaults(t *testing.T) {
+	t.Parallel()
+	t.Run("nil config", func(t *testing.T) {
+		t.Parallel()
+		handlers.ApplyHardwareConfigQueueDefaults(nil)
+	})
+	t.Run("nil hardware config queue", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{Ref: api.Ref{ID: "b1"}, ProviderID: "p1"},
 			},
-		},
-	}
-	got, err := handlers.ResolveBenchmarks(eval, nil)
-	if err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-	if len(got) != 1 || got[0].ID != "b1" {
-		t.Fatalf("expected one benchmark b1, got %v", got)
-	}
+		}
+		handlers.ApplyHardwareConfigQueueDefaults(cfg)
+		if cfg.Benchmarks[0].HardwareConfig != nil {
+			t.Fatal("expected HardwareConfig to stay nil")
+		}
+	})
+	t.Run("empty kind defaults to kueue", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{
+					Ref:        api.Ref{ID: "b1"},
+					ProviderID: "p1",
+					HardwareConfig: &api.BenchmarkHardwareConfig{
+						Queue: &api.QueueConfig{Name: "  q1  ", Kind: "  "},
+					},
+				},
+			},
+		}
+		handlers.ApplyHardwareConfigQueueDefaults(cfg)
+		q := cfg.Benchmarks[0].HardwareConfig.Queue
+		if q.Kind != "kueue" || q.Name != "q1" {
+			t.Fatalf("got kind %q name %q", q.Kind, q.Name)
+		}
+	})
+	t.Run("preserves explicit kind", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{
+					Ref:        api.Ref{ID: "b1"},
+					ProviderID: "p1",
+					HardwareConfig: &api.BenchmarkHardwareConfig{
+						Queue: &api.QueueConfig{Name: "q", Kind: "other"},
+					},
+				},
+			},
+		}
+		handlers.ApplyHardwareConfigQueueDefaults(cfg)
+		if cfg.Benchmarks[0].HardwareConfig.Queue.Kind != "other" {
+			t.Fatalf("got kind %q", cfg.Benchmarks[0].HardwareConfig.Queue.Kind)
+		}
+	})
+	t.Run("collection overrides", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			Collection: &api.CollectionRef{
+				ID: "c1",
+				Benchmarks: []api.EvaluationBenchmarkConfig{
+					{
+						ProviderID: "p1",
+						HardwareConfig: &api.BenchmarkHardwareConfig{
+							Queue: &api.QueueConfig{Name: "  cq  "},
+						},
+					},
+				},
+			},
+		}
+		handlers.ApplyHardwareConfigQueueDefaults(cfg)
+		q := cfg.Collection.Benchmarks[0].HardwareConfig.Queue
+		if q.Kind != "kueue" || q.Name != "cq" {
+			t.Fatalf("got kind %q name %q", q.Kind, q.Name)
+		}
+	})
+	t.Run("evaluation hardware_config queue defaults", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			HardwareConfig: &api.BenchmarkHardwareConfig{
+				Queue: &api.QueueConfig{Name: "  eval-hw  ", Kind: "  "},
+			},
+		}
+		handlers.ApplyHardwareConfigQueueDefaults(cfg)
+		q := cfg.HardwareConfig.Queue
+		if q.Kind != "kueue" || q.Name != "eval-hw" {
+			t.Fatalf("got kind %q name %q", q.Kind, q.Name)
+		}
+	})
+	t.Run("deprecated evaluation queue defaults", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			Queue: &api.QueueConfig{Name: "  legacy  ", Kind: "  "},
+		}
+		handlers.ApplyHardwareConfigQueueDefaults(cfg)
+		if cfg.Queue.Kind != "kueue" || cfg.Queue.Name != "legacy" {
+			t.Fatalf("got kind %q name %q", cfg.Queue.Kind, cfg.Queue.Name)
+		}
+	})
+}
+
+func TestValidateReadOnlyResolvedSHA(t *testing.T) {
+	t.Parallel()
+	t.Run("nil config", func(t *testing.T) {
+		t.Parallel()
+		if err := handlers.ValidateReadOnlyResolvedSHA(nil); err != nil {
+			t.Errorf("unexpected error for nil config: %v", err)
+		}
+	})
+	t.Run("no git ref — no error", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{TestDataRef: &api.TestDataRef{S3: &api.S3TestDataRef{Bucket: "b", Key: "k", SecretRef: "s"}}},
+			},
+		}
+		if err := handlers.ValidateReadOnlyResolvedSHA(cfg); err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+	t.Run("git ref without resolved_sha — no error", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{TestDataRef: &api.TestDataRef{Git: &api.GitTestDataRef{URL: "https://github.com/org/repo.git", Ref: "main"}}},
+			},
+		}
+		if err := handlers.ValidateReadOnlyResolvedSHA(cfg); err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+	t.Run("resolved_sha set on benchmark — returns error", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{TestDataRef: &api.TestDataRef{Git: &api.GitTestDataRef{URL: "https://github.com/org/repo.git", Ref: "main"}, ResolvedSHA: "abc123"}},
+			},
+		}
+		if err := handlers.ValidateReadOnlyResolvedSHA(cfg); err == nil {
+			t.Error("expected error when resolved_sha is set on benchmark")
+		}
+	})
+	t.Run("resolved_sha set on collection override — returns error", func(t *testing.T) {
+		t.Parallel()
+		cfg := &api.EvaluationJobConfig{
+			Collection: &api.CollectionRef{
+				ID: "coll-1",
+				Benchmarks: []api.EvaluationBenchmarkConfig{
+					{TestDataRef: &api.TestDataRef{Git: &api.GitTestDataRef{URL: "https://github.com/org/repo.git", Ref: "main"}, ResolvedSHA: "smuggled"}},
+				},
+			},
+		}
+		if err := handlers.ValidateReadOnlyResolvedSHA(cfg); err == nil {
+			t.Error("expected error when resolved_sha is set on collection override benchmark")
+		}
+	})
 }
 
 /* TODO: Fix this test
@@ -233,8 +417,8 @@ func TestHandleCreateEvaluationMarksFailedWhenRuntimeErrors(t *testing.T) {
 	runtime := &fakeRuntime{err: errors.New("runtime failed")}
 	validate := validation.NewValidator()
 
-	h := handlers.New(storage, validate, runtime, nil, nil)
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "")
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "")
 
 	req := &bodyRequest{
 		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
@@ -277,8 +461,8 @@ func TestHandleCreateEvaluationSucceedsWhenRuntimeOk(t *testing.T) {
 	storage := &fakeStorage{providerConfigs: providerConfigs}
 	runtime := &fakeRuntime{}
 	validate := validation.NewValidator()
-	h := handlers.New(storage, validate, runtime, nil, nil)
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-2", logger, time.Second, "test-user", "test-tenant")
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-2", logger, "test-user", "test-tenant")
 
 	req := &bodyRequest{
 		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
@@ -312,13 +496,13 @@ func TestHandleCancelEvaluationWithSoftDeleteDoesNotCleanupResources(t *testing.
 	}
 	runtime := &fakeRuntime{}
 	validate := validation.NewValidator()
-	h := handlers.New(storage, validate, runtime, nil, nil)
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-3", logger, time.Second, "test-user", "test-tenant")
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-3", logger, "test-user", "test-tenant")
 
 	req := &deleteRequest{
 		MockRequest: createMockRequest("DELETE", "/api/v1/evaluations/jobs/"+jobID),
 		queryValues: map[string][]string{"hard_delete": {"false"}},
-		pathValues:  map[string]string{constants.PATH_PARAMETER_JOB_ID: jobID},
+		pathValues:  map[string]string{constants.PathParameterJobID: jobID},
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
@@ -354,13 +538,13 @@ func TestHandleDeleteEvaluationCleansUpResources(t *testing.T) {
 	}
 	runtime := &fakeRuntime{}
 	validate := validation.NewValidator()
-	h := handlers.New(storage, validate, runtime, nil, nil)
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-4", logger, time.Second, "test-user", "test-tenant")
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-4", logger, "test-user", "test-tenant")
 
 	req := &deleteRequest{
 		MockRequest: createMockRequest("DELETE", "/api/v1/evaluations/jobs/"+jobID),
 		queryValues: map[string][]string{"hard_delete": {"true"}},
-		pathValues:  map[string]string{constants.PATH_PARAMETER_JOB_ID: jobID},
+		pathValues:  map[string]string{constants.PathParameterJobID: jobID},
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
@@ -383,13 +567,13 @@ func TestHandleCreateEvaluationRejectsMissingBenchmarkID(t *testing.T) {
 	storage := &fakeStorage{}
 	runtime := &fakeRuntime{}
 	validate := validation.NewValidator()
-	h := handlers.New(storage, validate, runtime, nil, nil)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
 
 	req := &bodyRequest{
 		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
 		body:        []byte(`{"name": "test-evaluation-job", "model":{"url":"http://test.com","name":"test"},"benchmarks":[{"provider_id":"garak"}]}`),
 	}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-3", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-3", logger, "test-user", "test-tenant")
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
 
@@ -408,7 +592,7 @@ func TestHandleCreateEvaluationRejectsMissingBenchmarks(t *testing.T) {
 	storage := &fakeStorage{}
 	runtime := &fakeRuntime{}
 	validate := validation.NewValidator()
-	h := handlers.New(storage, validate, runtime, nil, nil)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
 
 	index := 1
 
@@ -422,7 +606,7 @@ func TestHandleCreateEvaluationRejectsMissingBenchmarks(t *testing.T) {
 			body:        []byte(body),
 		}
 
-		ctx := executioncontext.NewExecutionContext(context.Background(), fmt.Sprintf("invalid-request-body-%d", index), logger, time.Second, "test-user", "test-tenant")
+		ctx := executioncontext.NewExecutionContext(context.Background(), fmt.Sprintf("invalid-request-body-%d", index), logger, "test-user", "test-tenant")
 		index++
 		recorder := httptest.NewRecorder()
 		resp := MockResponseWrapper{recorder: recorder}
@@ -443,13 +627,13 @@ func TestHandleCreateEvaluationRejectsMissingProviderID(t *testing.T) {
 	storage := &fakeStorage{}
 	runtime := &fakeRuntime{}
 	validate := validation.NewValidator()
-	h := handlers.New(storage, validate, runtime, nil, nil)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
 
 	req := &bodyRequest{
 		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
 		body:        []byte(`{"name": "test-evaluation-job", "model":{"url":"http://test.com","name":"test"},"benchmarks":[{"id":"bench-1"}]}`),
 	}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-4", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-4", logger, "test-user", "test-tenant")
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
 
@@ -478,8 +662,8 @@ func TestHandleCreateEvaluationRejectsInvalidProviderID(t *testing.T) {
 	storage := &fakeStorage{providerConfigs: providerConfigs}
 	runtime := &fakeRuntime{}
 	validate := validation.NewValidator()
-	h := handlers.New(storage, validate, runtime, nil, nil)
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-invalid-provider", logger, time.Second, "test-user", "test-tenant")
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-invalid-provider", logger, "test-user", "test-tenant")
 
 	req := &bodyRequest{
 		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
@@ -510,8 +694,8 @@ func TestHandleCreateEvaluationRejectsInvalidBenchmarkID(t *testing.T) {
 	storage := &fakeStorage{providerConfigs: providerConfigs}
 	runtime := &fakeRuntime{}
 	validate := validation.NewValidator()
-	h := handlers.New(storage, validate, runtime, nil, nil)
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-invalid-benchmark", logger, time.Second, "test-user", "test-tenant")
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-invalid-benchmark", logger, "test-user", "test-tenant")
 
 	req := &bodyRequest{
 		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
@@ -540,7 +724,7 @@ func TestHandleListEvaluations(t *testing.T) {
 	}
 	validate := validation.NewValidator()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
 
 	req := &listEvaluationsRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/jobs"),
@@ -549,7 +733,7 @@ func TestHandleListEvaluations(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleListEvaluations(ctx, req, resp)
 
@@ -581,15 +765,15 @@ func TestHandleGetEvaluation(t *testing.T) {
 	}
 	validate := validation.NewValidator()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
 
 	req := &deleteRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/jobs/job-get"),
-		pathValues:  map[string]string{constants.PATH_PARAMETER_JOB_ID: "job-get"},
+		pathValues:  map[string]string{constants.PathParameterJobID: "job-get"},
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleGetEvaluation(ctx, req, resp)
 
@@ -609,7 +793,7 @@ func TestHandleGetEvaluation_MissingPathParam(t *testing.T) {
 	storage := &fakeStorage{}
 	validate := validation.NewValidator()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
 
 	req := &deleteRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/jobs/"),
@@ -617,7 +801,7 @@ func TestHandleGetEvaluation_MissingPathParam(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleGetEvaluation(ctx, req, resp)
 
@@ -639,7 +823,7 @@ func TestHandleUpdateEvaluation(t *testing.T) {
 	storage := &updateEvaluationStorage{fakeStorage: &fakeStorage{
 		job: &api.EvaluationJobResource{
 			EvaluationJobConfig: api.EvaluationJobConfig{
-				Benchmarks: []api.BenchmarkConfig{
+				Benchmarks: []api.EvaluationBenchmarkConfig{
 					{Ref: api.Ref{ID: "b1"}, ProviderID: "p1"},
 				},
 			},
@@ -647,7 +831,7 @@ func TestHandleUpdateEvaluation(t *testing.T) {
 	}}
 	validate := validation.NewValidator()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
 
 	body := `{"benchmark_status_event":{"provider_id":"p1","id":"b1","status":"completed"}}`
 	req := &bodyRequest{
@@ -656,11 +840,11 @@ func TestHandleUpdateEvaluation(t *testing.T) {
 	}
 	reqWithPath := &updateEvaluationRequest{
 		bodyRequest: req,
-		pathValues:  map[string]string{constants.PATH_PARAMETER_JOB_ID: "job-update"},
+		pathValues:  map[string]string{constants.PathParameterJobID: "job-update"},
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
 
@@ -669,3 +853,844 @@ func TestHandleUpdateEvaluation(t *testing.T) {
 	}
 }
 */
+
+type updateEvaluationRequest struct {
+	*bodyRequest
+	pathValues map[string]string
+}
+
+func (r *updateEvaluationRequest) PathValue(name string) string {
+	return r.pathValues[name]
+}
+
+func TestHandleUpdateEvaluationRejectsCancelledStatus(t *testing.T) {
+	storage := &fakeStorage{}
+	validate := testhelpers.NewValidator(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
+
+	body := `{"benchmark_status_event":{"provider_id":"p1","id":"b1","status":"cancelled"}}`
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs/job-1/events"),
+		body:        []byte(body),
+	}
+	reqWithPath := &updateEvaluationRequest{
+		bodyRequest: req,
+		pathValues:  map[string]string{"job_id": "job-1"},
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-cancel", logger, "test-user", "test-tenant")
+
+	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
+
+	if recorder.Code != 400 {
+		t.Fatalf("expected status 400 for cancelled status via events endpoint, got %d body %s", recorder.Code, recorder.Body.String())
+	}
+	respBody := recorder.Body.String()
+	if !strings.Contains(respBody, "request_validation_failed") {
+		t.Fatalf("expected request_validation_failed in body, got %q", respBody)
+	}
+}
+
+func TestHandleUpdateEvaluation_PersistsResolvedSHAFromJobMeta(t *testing.T) {
+	t.Parallel()
+	var gotID string
+	var gotIndex int
+	var gotSHA string
+
+	base := &fakeStorage{
+		job: &api.EvaluationJobResource{
+			EvaluationJobConfig: api.EvaluationJobConfig{
+				Benchmarks: []api.EvaluationBenchmarkConfig{
+					{Ref: api.Ref{ID: "b1"}, ProviderID: "p1"},
+				},
+			},
+			Status: &api.EvaluationJobStatus{
+				EvaluationJobState: api.EvaluationJobState{State: api.OverallStateRunning},
+			},
+		},
+		updateResolvedSHAFn: func(id string, benchmarkIndex int, sha string) error {
+			gotID, gotIndex, gotSHA = id, benchmarkIndex, sha
+			return nil
+		},
+	}
+	storage := &updateEvaluationStorage{fakeStorage: base}
+
+	validate := testhelpers.NewValidator(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
+
+	body := `{"benchmark_status_event":{"provider_id":"p1","id":"b1","status":"running","benchmark_index":0,"job_meta":{"resolved_sha":"deadbeefcafebabe"}}}`
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs/job-sha/events"),
+		body:        []byte(body),
+	}
+	reqWithPath := &updateEvaluationRequest{
+		bodyRequest: req,
+		pathValues:  map[string]string{"job_id": "job-sha"},
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-sha", logger, "test-user", "test-tenant")
+
+	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
+
+	if recorder.Code != 204 {
+		t.Fatalf("expected 204, got %d body %s", recorder.Code, recorder.Body.String())
+	}
+	eventSeen := storage.lastStatusEvent
+	if eventSeen == nil || eventSeen.BenchmarkStatusEvent == nil {
+		t.Fatal("expected status event to be passed to storage")
+	}
+	if eventSeen.BenchmarkStatusEvent.JobMeta != nil {
+		t.Fatalf("JobMeta should be cleared before UpdateEvaluationJob, got %+v", eventSeen.BenchmarkStatusEvent.JobMeta)
+	}
+	if gotID != "job-sha" || gotIndex != 0 || gotSHA != "deadbeefcafebabe" {
+		t.Fatalf("UpdateEvaluationJobResolvedSHA(%q,%d,%q), want (job-sha,0,deadbeefcafebabe)", gotID, gotIndex, gotSHA)
+	}
+}
+
+func TestHandleUpdateEvaluationAcceptsValidPhase(t *testing.T) {
+	t.Parallel()
+	storage := &updateEvaluationStorage{fakeStorage: &fakeStorage{}}
+	validate := testhelpers.NewValidator(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
+
+	body := `{"benchmark_status_event":{"provider_id":"p1","id":"b1","status":"running","phase":"running_evaluation"}}`
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs/job-phase/events"),
+		body:        []byte(body),
+	}
+	reqWithPath := &updateEvaluationRequest{
+		bodyRequest: req,
+		pathValues:  map[string]string{"job_id": "job-phase"},
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-phase", logger, "test-user", "test-tenant")
+
+	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
+
+	if recorder.Code != 204 {
+		t.Fatalf("expected status 204, got %d body %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestHandleUpdateEvaluationStampsRuntimeMessageOrigins(t *testing.T) {
+	t.Parallel()
+	storage := &updateEvaluationStorage{fakeStorage: &fakeStorage{}}
+	validate := testhelpers.NewValidator(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
+
+	body := `{"benchmark_status_event":{"provider_id":"p1","id":"b1","status":"failed","error_message":{"message":"adapter failed","message_code":"ADAPTER_FAIL"},"warning_message":{"message":"adapter warning","message_code":"ADAPTER_WARN"}}}`
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs/job-runtime-origin/events"),
+		body:        []byte(body),
+	}
+	reqWithPath := &updateEvaluationRequest{
+		bodyRequest: req,
+		pathValues:  map[string]string{"job_id": "job-runtime-origin"},
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-runtime-origin", logger, "test-user", "test-tenant")
+
+	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
+
+	if recorder.Code != 204 {
+		t.Fatalf("expected status 204, got %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if storage.lastStatusEvent == nil || storage.lastStatusEvent.BenchmarkStatusEvent == nil {
+		t.Fatal("expected status event to be stored")
+	}
+	event := storage.lastStatusEvent.BenchmarkStatusEvent
+	if event.ErrorMessage == nil || event.ErrorMessage.MessageOrigin != api.MessageOriginRuntime {
+		t.Fatalf("expected runtime error origin, got %+v", event.ErrorMessage)
+	}
+	if event.WarningMessage == nil || event.WarningMessage.MessageOrigin != api.MessageOriginRuntime {
+		t.Fatalf("expected runtime warning origin, got %+v", event.WarningMessage)
+	}
+}
+
+func TestHandleUpdateEvaluationPreservesProvidedMessageOrigins(t *testing.T) {
+	t.Parallel()
+	storage := &updateEvaluationStorage{fakeStorage: &fakeStorage{}}
+	validate := testhelpers.NewValidator(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
+
+	body := `{"benchmark_status_event":{"provider_id":"p1","id":"b1","status":"failed","error_message":{"message":"adapter failed","message_code":"ADAPTER_FAIL","message_origin":"server"},"warning_message":{"message":"adapter warning","message_code":"ADAPTER_WARN","message_origin":"server"}}}`
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs/job-preserve-origin/events"),
+		body:        []byte(body),
+	}
+	reqWithPath := &updateEvaluationRequest{
+		bodyRequest: req,
+		pathValues:  map[string]string{"job_id": "job-preserve-origin"},
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-preserve-origin", logger, "test-user", "test-tenant")
+
+	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
+
+	if recorder.Code != 204 {
+		t.Fatalf("expected status 204, got %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if storage.lastStatusEvent == nil || storage.lastStatusEvent.BenchmarkStatusEvent == nil {
+		t.Fatal("expected status event to be stored")
+	}
+	event := storage.lastStatusEvent.BenchmarkStatusEvent
+	if event.ErrorMessage == nil || event.ErrorMessage.MessageOrigin != api.MessageOriginServer {
+		t.Fatalf("expected server error origin to be preserved, got %+v", event.ErrorMessage)
+	}
+	if event.WarningMessage == nil || event.WarningMessage.MessageOrigin != api.MessageOriginServer {
+		t.Fatalf("expected server warning origin to be preserved, got %+v", event.WarningMessage)
+	}
+}
+
+func TestHandleUpdateEvaluationRewritesSidecarURLsInMessages(t *testing.T) {
+	t.Parallel()
+	storage := &updateEvaluationStorage{fakeStorage: &fakeStorage{
+		job: &api.EvaluationJobResource{
+			EvaluationJobConfig: api.EvaluationJobConfig{
+				Model: &api.ModelRef{URL: "https://api.openai.com/v1", Name: "gpt"},
+				Exports: &api.EvaluationExports{
+					OCI: &api.EvaluationExportsOCI{
+						Coordinates: api.OCICoordinates{
+							OCIHost:       "quay.io",
+							OCIRepository: "org/repo",
+						},
+					},
+				},
+			},
+			Status: &api.EvaluationJobStatus{
+				EvaluationJobState: api.EvaluationJobState{State: api.OverallStateRunning},
+			},
+		},
+	}}
+	validate := testhelpers.NewValidator(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &config.Config{
+		MLFlow:  &config.MLFlowConfig{TrackingURI: "https://mlflow.example.com"},
+		Sidecar: &config.SidecarConfig{BaseURL: "http://localhost:8080"},
+	}
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, cfg, nil)
+
+	body := `{"benchmark_status_event":{"provider_id":"p1","id":"b1","status":"failed","error_message":{"message":"Model endpoint returned HTTP 404: Not Found for url: http://localhost:8080/v1/completions","message_code":"ADAPTER_FAIL"},"warning_message":{"message":"MLflow warn for url: http://localhost:8080/api/2.0/mlflow/runs/create","message_code":"ADAPTER_WARN"}}}`
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs/job-rewrite/events"),
+		body:        []byte(body),
+	}
+	reqWithPath := &updateEvaluationRequest{
+		bodyRequest: req,
+		pathValues:  map[string]string{"job_id": "job-rewrite"},
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-rewrite", logger, "test-user", "test-tenant")
+
+	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
+
+	if recorder.Code != 204 {
+		t.Fatalf("expected status 204, got %d body %s", recorder.Code, recorder.Body.String())
+	}
+	event := storage.lastStatusEvent.BenchmarkStatusEvent
+	wantErr := "Model endpoint returned HTTP 404: Not Found for url: https://api.openai.com/v1/completions"
+	if event.ErrorMessage == nil || event.ErrorMessage.Message != wantErr {
+		t.Fatalf("error message = %#v, want %q", event.ErrorMessage, wantErr)
+	}
+	wantWarn := "MLflow warn for url: https://mlflow.example.com/api/2.0/mlflow/runs/create"
+	if event.WarningMessage == nil || event.WarningMessage.Message != wantWarn {
+		t.Fatalf("warning message = %#v, want %q", event.WarningMessage, wantWarn)
+	}
+}
+
+func TestHandleUpdateEvaluation_MissingBenchmarkStatusEventReturns400(t *testing.T) {
+	t.Parallel()
+	storage := &updateEvaluationStorage{fakeStorage: &fakeStorage{}}
+	validate := testhelpers.NewValidator(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
+
+	// StatusEvent with no benchmark_status_event must be rejected by the required validator.
+	body := `{}`
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs/job-empty/events"),
+		body:        []byte(body),
+	}
+	reqWithPath := &updateEvaluationRequest{
+		bodyRequest: req,
+		pathValues:  map[string]string{"job_id": "job-empty"},
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-empty", logger, "test-user", "test-tenant")
+
+	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
+
+	if recorder.Code != 400 {
+		t.Fatalf("expected 400, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestHandleUpdateEvaluationRejectsInvalidPhase(t *testing.T) {
+	t.Parallel()
+	storage := &updateEvaluationStorage{fakeStorage: &fakeStorage{}}
+	validate := testhelpers.NewValidator(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
+
+	body := `{"benchmark_status_event":{"provider_id":"p1","id":"b1","status":"running","phase":"invalid_phase"}}`
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs/job-bad-phase/events"),
+		body:        []byte(body),
+	}
+	reqWithPath := &updateEvaluationRequest{
+		bodyRequest: req,
+		pathValues:  map[string]string{"job_id": "job-bad-phase"},
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-bad-phase", logger, "test-user", "test-tenant")
+
+	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
+
+	if recorder.Code != 400 {
+		t.Fatalf("expected status 400 for invalid phase, got %d body %s", recorder.Code, recorder.Body.String())
+	}
+	respBody := recorder.Body.String()
+	if !strings.Contains(respBody, "request_validation_failed") {
+		t.Fatalf("expected request_validation_failed in body, but got %q", respBody)
+	}
+}
+
+func TestHandleUpdateEvaluationDispatchesPhaseTransitionNotification(t *testing.T) {
+	t.Parallel()
+	job := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-notify"},
+		},
+	}
+	storage := &updateEvaluationStorage{fakeStorage: &fakeStorage{job: job}}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+
+	body := `{"benchmark_status_event":{"provider_id":"p1","id":"b1","status":"running","benchmark_index":2}}`
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs/job-notify/events"),
+		body:        []byte(body),
+	}
+	reqWithPath := &updateEvaluationRequest{
+		bodyRequest: req,
+		pathValues:  map[string]string{"job_id": "job-notify"},
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-notify", logger, "test-user", "test-tenant")
+
+	h.HandleUpdateEvaluation(ctx, reqWithPath, resp)
+
+	if recorder.Code != 204 {
+		t.Fatalf("expected status 204, got %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if runtime.notifiedJob == nil {
+		t.Fatal("expected NotifyJobPhaseTransition to be called with a non-nil job")
+	}
+	if runtime.notifiedJob.Resource.ID != job.Resource.ID {
+		t.Errorf("notified job ID = %q, want %q", runtime.notifiedJob.Resource.ID, job.Resource.ID)
+	}
+	if runtime.notifiedBenchmarkIndex != 2 {
+		t.Errorf("notified benchmark index = %d, want 2", runtime.notifiedBenchmarkIndex)
+	}
+	if runtime.notifiedState != api.StateRunning {
+		t.Errorf("notified state = %q, want %q", runtime.notifiedState, api.StateRunning)
+	}
+}
+
+func TestHandleCreateEvaluationRejectsExperimentWhenMLflowDisabled(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	providerConfigs := map[string]api.ProviderResource{
+		"garak": {
+			Resource: api.Resource{ID: "garak"},
+			ProviderConfig: api.ProviderConfig{
+				Benchmarks: []api.BenchmarkResource{
+					{ID: "bench-1"},
+				},
+			},
+		},
+	}
+	storage := &fakeStorage{providerConfigs: providerConfigs}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-mlflow-exp", logger, "test-user", "test-tenant")
+
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+		body:        []byte(`{"name": "test-evaluation-job", "model":{"url":"http://test.com","name":"test"},"benchmarks":[{"id":"bench-1","provider_id":"garak"}],"experiment":{"name":"my-experiment"}}`),
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+
+	h.HandleCreateEvaluation(ctx, req, resp)
+
+	if runtime.called {
+		t.Fatalf("did not expect runtime when MLflow is disabled and experiment is set")
+	}
+	if recorder.Code == 202 {
+		t.Fatalf("expected error response, got 202")
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, "mlflow_required_for_experiment") {
+		t.Fatalf("expected mlflow_required_for_experiment in body, got %q", body)
+	}
+}
+
+func TestHandleCreateEvaluationRejectsEmptyExperimentName(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	providerConfigs := map[string]api.ProviderResource{
+		"garak": {
+			Resource: api.Resource{ID: "garak"},
+			ProviderConfig: api.ProviderConfig{
+				Benchmarks: []api.BenchmarkResource{
+					{ID: "bench-1"},
+				},
+			},
+		},
+	}
+	storage := &fakeStorage{providerConfigs: providerConfigs}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-empty-exp", logger, "test-user", "test-tenant")
+
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+		body:        []byte(`{"name": "test-evaluation-job", "model":{"url":"http://test.com","name":"test"},"benchmarks":[{"id":"bench-1","provider_id":"garak"}],"experiment":{"name":""}}`),
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+
+	h.HandleCreateEvaluation(ctx, req, resp)
+
+	if runtime.called {
+		t.Fatalf("did not expect runtime when experiment name is empty")
+	}
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for empty experiment name, got %d", recorder.Code)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, "request_validation_failed") {
+		t.Fatalf("expected request_validation_failed in body, got %q", body)
+	}
+}
+
+func TestHandleListEvaluations_WriteJSON_logsExtraArgs(t *testing.T) {
+	t.Parallel()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	storage := &listEvaluationsStorage{
+		fakeStorage: &fakeStorage{},
+		jobs: []api.EvaluationJobResource{
+			{Resource: api.EvaluationResource{Resource: api.Resource{ID: "job-1"}}},
+			{Resource: api.EvaluationResource{Resource: api.Resource{ID: "job-2"}}},
+		},
+	}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
+
+	req := &listEvaluationsRequest{
+		MockRequest: createMockRequest("GET", "/api/v1/evaluations/jobs"),
+		queryValues: map[string][]string{},
+		pathValues:  map[string]string{},
+	}
+	recorder := httptest.NewRecorder()
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-writejson-extra", logger, "test-user", "test-tenant")
+	resp := server.NewRespWrapper(recorder, ctx)
+
+	h.HandleListEvaluations(ctx, req, resp)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d body %s", recorder.Code, recorder.Body.String())
+	}
+
+	var successRecord map[string]any
+	for _, line := range strings.Split(logBuf.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			t.Fatalf("log line is not JSON: %v\n%s", err, line)
+		}
+		if obj["msg"] == "Request successful" {
+			successRecord = obj
+			break
+		}
+	}
+	if successRecord == nil {
+		t.Fatalf("expected a Request successful log record, got:\n%s", logBuf.String())
+	}
+	nItems := float64(len(storage.jobs))
+	if successRecord["count"] != nItems {
+		t.Fatalf("log count: got %v want %v", successRecord["count"], nItems)
+	}
+	if successRecord["total_count"] != nItems {
+		t.Fatalf("log total_count: got %v want %v", successRecord["total_count"], nItems)
+	}
+}
+
+func TestHandleCreateEvaluationRejectsInvalidQueueName(t *testing.T) {
+	t.Parallel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	storage := &fakeStorage{}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+
+	invalidNames := []string{
+		"user-queue!@#$%",
+		"-starts-with-dash",
+		"ends-with-dash-",
+		"has spaces",
+		".starts-with-dot",
+	}
+	locations := []struct {
+		name string
+		body func(queueName string) string
+	}{
+		{
+			name: "benchmark_hardware_config",
+			body: func(queueName string) string {
+				return fmt.Sprintf(`{"name":"test-job","model":{"url":"http://test.com","name":"test"},"benchmarks":[{"id":"b","provider_id":"p","hardware_config":{"queue":{"name":%q}}}]}`, queueName)
+			},
+		},
+		{
+			name: "evaluation_hardware_config",
+			body: func(queueName string) string {
+				return fmt.Sprintf(`{"name":"test-job","model":{"url":"http://test.com","name":"test"},"benchmarks":[{"id":"b","provider_id":"p"}],"hardware_config":{"queue":{"name":%q}}}`, queueName)
+			},
+		},
+		{
+			name: "deprecated_evaluation_queue",
+			body: func(queueName string) string {
+				return fmt.Sprintf(`{"name":"test-job","model":{"url":"http://test.com","name":"test"},"benchmarks":[{"id":"b","provider_id":"p"}],"queue":{"name":%q}}`, queueName)
+			},
+		},
+	}
+	for _, loc := range locations {
+		for _, name := range invalidNames {
+			t.Run(loc.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				req := &bodyRequest{
+					MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+					body:        []byte(loc.body(name)),
+				}
+				ctx := executioncontext.NewExecutionContext(context.Background(), "req-invalid-queue", logger, "test-user", "test-tenant")
+				recorder := httptest.NewRecorder()
+				resp := MockResponseWrapper{recorder: recorder}
+
+				h.HandleCreateEvaluation(ctx, req, resp)
+
+				if runtime.called {
+					t.Fatalf("did not expect runtime to be invoked for queue name %q", name)
+				}
+				if recorder.Code != 400 {
+					t.Fatalf("expected status 400 for queue name %q, got %d", name, recorder.Code)
+				}
+			})
+		}
+	}
+}
+
+func TestHandleCreateEvaluationRejectsInvalidHardwareProfileRef(t *testing.T) {
+	t.Parallel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	storage := &fakeStorage{}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+
+	invalidNames := []string{
+		"profile!@#$%",
+		"-starts-with-dash",
+		"has spaces",
+	}
+	for _, name := range invalidNames {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			body := fmt.Sprintf(`{"name":"test-job","model":{"url":"http://test.com","name":"test"},"benchmarks":[{"id":"b","provider_id":"p","hardware_config":{"hardware_profile_name":%q}}]}`, name)
+			req := &bodyRequest{
+				MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+				body:        []byte(body),
+			}
+			ctx := executioncontext.NewExecutionContext(context.Background(), "req-invalid-hwp", logger, "test-user", "test-tenant")
+			recorder := httptest.NewRecorder()
+			resp := MockResponseWrapper{recorder: recorder}
+
+			h.HandleCreateEvaluation(ctx, req, resp)
+
+			if runtime.called {
+				t.Fatalf("did not expect runtime to be invoked for hardware profile ref %q", name)
+			}
+			if recorder.Code != 400 {
+				t.Fatalf("expected status 400 for hardware profile ref %q, got %d", name, recorder.Code)
+			}
+		})
+	}
+}
+
+func TestHandleCreateEvaluationRejectsWhenHardwareProfileValidationFails(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	providerConfigs := map[string]api.ProviderResource{
+		"garak": {
+			Resource: api.Resource{ID: "garak"},
+			ProviderConfig: api.ProviderConfig{
+				Benchmarks: []api.BenchmarkResource{
+					{ID: "bench-1"},
+				},
+			},
+		},
+	}
+	storage := &fakeStorage{providerConfigs: providerConfigs}
+	runtime := &fakeRuntime{
+		validateHWErr: serviceerrors.NewServiceError(messages.HardwareProfileNotFound, "Name", "missing-profile"),
+	}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-hwp-validate", logger, "test-user", "test-tenant")
+
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+		body:        []byte(`{"name":"test-job","model":{"url":"http://test.com","name":"test"},"benchmarks":[{"id":"bench-1","provider_id":"garak","hardware_config":{"hardware_profile_name":"missing-profile"}}]}`),
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+
+	h.HandleCreateEvaluation(ctx, req, resp)
+
+	if !runtime.validateHWCalled {
+		t.Fatal("expected ValidateHardwareProfiles to be invoked")
+	}
+	if runtime.called {
+		t.Fatal("did not expect RunEvaluationJob when hardware profile validation fails")
+	}
+	if recorder.Code != 404 {
+		t.Fatalf("expected status 404, got %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "hardware_profile_not_found") {
+		t.Fatalf("expected hardware_profile_not_found, got %s", recorder.Body.String())
+	}
+}
+
+func TestHandleCreateEvaluationCallsValidateHardwareProfilesOnSuccess(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	providerConfigs := map[string]api.ProviderResource{
+		"garak": {
+			Resource: api.Resource{ID: "garak"},
+			ProviderConfig: api.ProviderConfig{
+				Benchmarks: []api.BenchmarkResource{
+					{ID: "bench-1"},
+				},
+			},
+		},
+	}
+	storage := &fakeStorage{providerConfigs: providerConfigs}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-hwp-ok", logger, "test-user", "test-tenant")
+
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+		body:        []byte(`{"name":"test-job","model":{"url":"http://test.com","name":"test"},"benchmarks":[{"id":"bench-1","provider_id":"garak","hardware_config":{"hardware_profile_name":"cpu-profile"}}]}`),
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+
+	h.HandleCreateEvaluation(ctx, req, resp)
+
+	if !runtime.validateHWCalled {
+		t.Fatal("expected ValidateHardwareProfiles to be invoked")
+	}
+	if !runtime.called {
+		t.Fatal("expected RunEvaluationJob after successful hardware profile validation")
+	}
+	if recorder.Code != 202 {
+		t.Fatalf("expected status 202, got %d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestHandleCreateEvaluationValidatesEvaluationHardwareConfigFallback(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	providerConfigs := map[string]api.ProviderResource{
+		"garak": {
+			Resource: api.Resource{ID: "garak"},
+			ProviderConfig: api.ProviderConfig{
+				Benchmarks: []api.BenchmarkResource{
+					{ID: "bench-1"},
+				},
+			},
+		},
+	}
+	storage := &fakeStorage{providerConfigs: providerConfigs}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-eval-hw-fallback", logger, "test-user", "test-tenant")
+
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+		body: []byte(`{
+			"name":"test-job",
+			"model":{"url":"http://test.com","name":"test"},
+			"benchmarks":[{"id":"bench-1","provider_id":"garak"}],
+			"hardware_config":{"hardware_profile_name":"fallback-profile"}
+		}`),
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+
+	h.HandleCreateEvaluation(ctx, req, resp)
+
+	if !runtime.validateHWCalled {
+		t.Fatal("expected ValidateHardwareProfiles to be invoked")
+	}
+	if len(runtime.validateHWBenchmarks) != 1 {
+		t.Fatalf("expected 1 benchmark for validation, got %d", len(runtime.validateHWBenchmarks))
+	}
+	hw := runtime.validateHWBenchmarks[0].HardwareConfig
+	if hw == nil || hw.HardwareProfileName != "fallback-profile" {
+		t.Fatalf("expected evaluation.hardware_config applied as fallback for validation, got %#v", hw)
+	}
+	if recorder.Code != 202 {
+		t.Fatalf("expected status 202, got %d body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	var created api.EvaluationJobResource
+	if err := json.Unmarshal(recorder.Body.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	// Response keeps evaluation-level hardware_config and does not copy it onto the benchmark.
+	if created.Benchmarks[0].HardwareConfig != nil {
+		t.Fatal("expected response benchmark hardware_config to remain nil")
+	}
+	if created.HardwareConfig == nil || created.HardwareConfig.HardwareProfileName != "fallback-profile" {
+		t.Fatalf("expected response evaluation.hardware_config, got %#v", created.HardwareConfig)
+	}
+}
+
+func TestHandleCreateEvaluationRejectsEmptyModelURL_WithRuntime(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	providerConfigs := map[string]api.ProviderResource{
+		"garak": {
+			Resource: api.Resource{ID: "garak"},
+			ProviderConfig: api.ProviderConfig{
+				Benchmarks: []api.BenchmarkResource{
+					{ID: "bench-1"},
+				},
+			},
+		},
+	}
+	storage := &fakeStorage{providerConfigs: providerConfigs}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-model-url", logger, "test-user", "test-tenant")
+
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+		body:        []byte(`{"name":"test-job","model":{"name":"model"},"benchmarks":[{"id":"bench-1","provider_id":"garak"}]}`),
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+
+	h.HandleCreateEvaluation(ctx, req, resp)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, recorder.Code)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, "model_url_required") {
+		t.Fatalf("expected model_url_required error in body, got: %s", body)
+	}
+}
+
+func TestHandleCreateEvaluationAcceptsEmptyModelURL_AllPreRecordedData(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	providerConfigs := map[string]api.ProviderResource{
+		"garak": {
+			Resource: api.Resource{ID: "garak"},
+			ProviderConfig: api.ProviderConfig{
+				Benchmarks: []api.BenchmarkResource{
+					{ID: "bench-1"},
+				},
+			},
+		},
+	}
+	storage := &fakeStorage{providerConfigs: providerConfigs}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-pre-recorded", logger, "test-user", "test-tenant")
+
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+		body:        []byte(`{"name":"test-job","model":{"name":"model"},"benchmarks":[{"id":"bench-1","provider_id":"garak","test_data_ref":{"type":"pre_recorded_data","s3":{"bucket":"b","key":"k","secret_ref":"s"}}}]}`),
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+
+	h.HandleCreateEvaluation(ctx, req, resp)
+
+	if recorder.Code != 202 {
+		t.Fatalf("expected 202 when all benchmarks have pre_recorded_data and model URL is empty, got %d: %s",
+			recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestHandleCreateEvaluationRejectsEmptyModelURL_MixedBenchmarks(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	providerConfigs := map[string]api.ProviderResource{
+		"garak": {
+			Resource: api.Resource{ID: "garak"},
+			ProviderConfig: api.ProviderConfig{
+				Benchmarks: []api.BenchmarkResource{
+					{ID: "bench-1"},
+					{ID: "bench-2"},
+				},
+			},
+		},
+	}
+	storage := &fakeStorage{providerConfigs: providerConfigs}
+	runtime := &fakeRuntime{}
+	validate := testhelpers.NewValidator(t)
+	h := handlers.New(storage, validate, runtime, nil, nil, nil)
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-mixed", logger, "test-user", "test-tenant")
+
+	req := &bodyRequest{
+		MockRequest: createMockRequest("POST", "/api/v1/evaluations/jobs"),
+		body:        []byte(`{"name":"test-job","model":{"name":"model"},"benchmarks":[{"id":"bench-1","provider_id":"garak","test_data_ref":{"type":"pre_recorded_data","s3":{"bucket":"b","key":"k","secret_ref":"s"}}},{"id":"bench-2","provider_id":"garak"}]}`),
+	}
+	recorder := httptest.NewRecorder()
+	resp := MockResponseWrapper{recorder: recorder}
+
+	h.HandleCreateEvaluation(ctx, req, resp)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, recorder.Code)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, "model_url_required") {
+		t.Fatalf("expected model_url_required error in body, got: %s", body)
+	}
+}

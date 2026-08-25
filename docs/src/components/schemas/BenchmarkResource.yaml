@@ -4,6 +4,9 @@ properties:
   id:
     type: string
     description: Benchmark ID
+  url:
+    type: string
+    description: Optional documentation or info URL for this benchmark (from provider config).
   name:
     type: string
     description: Benchmark name
@@ -33,3 +36,6 @@ properties:
     $ref: ./PrimaryScore.yaml
   pass_criteria:
     $ref: ./PassCriteria.yaml
+  agent:
+    $ref: ./BenchmarkAgentMetadata.yaml
+    description: Agent discoverability metadata for this benchmark

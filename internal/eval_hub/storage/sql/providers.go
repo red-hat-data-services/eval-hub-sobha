@@ -3,6 +3,7 @@ package sql
 import (
 	"database/sql"
 	"encoding/json"
+	"time"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
@@ -17,6 +18,12 @@ func (s *sqlStorage) CreateProvider(provider *api.ProviderResource) error {
 }
 
 func (s *sqlStorage) createProviderTxn(txn *sql.Tx, provider *api.ProviderResource) error {
+	if provider.Resource.CreatedAt.IsZero() {
+		provider.Resource.CreatedAt = time.Now()
+	}
+	if provider.Resource.UpdatedAt.IsZero() {
+		provider.Resource.UpdatedAt = provider.Resource.CreatedAt
+	}
 	providerJSON, err := s.createProviderEntity(provider)
 	if err != nil {
 		return se.NewServiceError(messages.InternalServerError, "Error", err)
@@ -79,7 +86,7 @@ func (s *sqlStorage) getUserProviderTransactional(txn *sql.Tx, id string) (*api.
 }
 
 func (s *sqlStorage) deleteProviderTxn(txn *sql.Tx, id string) error {
-	deleteQuery, args := s.statementsFactory.CreateDeleteEntityStatement(s.tenant, shared.TABLE_PROVIDERS, id)
+	deleteQuery, args := s.statementsFactory.CreateDeleteEntityStatement(s.tenant, shared.TableProviders, id)
 	_, err := s.exec(txn, deleteQuery, args...)
 	if err != nil {
 		s.logger.Error("Failed to delete provider", "error", err, "id", id)
@@ -108,8 +115,11 @@ func (s *sqlStorage) DeleteProvider(id string) error {
 }
 
 func (s *sqlStorage) GetProviders(filter *abstractions.QueryFilter) (*abstractions.QueryResults[api.ProviderResource], error) {
-	var txn *sql.Tx
-	return listEntities[api.ProviderResource](s, txn, shared.TABLE_PROVIDERS, filter)
+	return s.getProvidersTransactional(nil, filter)
+}
+
+func (s *sqlStorage) getProvidersTransactional(txn *sql.Tx, filter *abstractions.QueryFilter) (*abstractions.QueryResults[api.ProviderResource], error) {
+	return listEntities[api.ProviderResource](s, txn, shared.TableProviders, filter)
 }
 
 func (s *sqlStorage) UpdateProvider(id string, providerConfig *api.ProviderConfig) (*api.ProviderResource, error) {
@@ -147,7 +157,7 @@ func (s *sqlStorage) updateProviderTransactional(txn *sql.Tx, providerID string,
 	if err != nil {
 		return se.NewServiceError(messages.InternalServerError, "Error", err)
 	}
-	updateStmt, args := s.statementsFactory.CreateUpdateEntityStatement(s.tenant, shared.TABLE_PROVIDERS, providerID, string(providerJSON), nil)
+	updateStmt, args := s.statementsFactory.CreateUpdateEntityStatement(s.tenant, shared.TableProviders, providerID, string(providerJSON), nil)
 	_, err = s.exec(txn, updateStmt, args...)
 	if err != nil {
 		s.logger.Error("Failed to update provider", "error", err, "id", providerID)
@@ -159,13 +169,6 @@ func (s *sqlStorage) updateProviderTransactional(txn *sql.Tx, providerID string,
 func (s *sqlStorage) PatchProvider(id string, patches *api.Patch) (*api.ProviderResource, error) {
 	var updated *api.ProviderResource
 	err := s.withTransaction("patch provider", id, func(txn *sql.Tx) error {
-		// TODO: verify the patches and return a validation error if they are on invalid fields
-		//for _, patch := range *patches {
-		//if isImmutablePatchPath(patch.Path) {
-		//	return se.NewServiceError(messages.InvalidJSONRequest, "Type", "provider", "Error", "Invalid patch path")
-		//}
-		//}
-
 		persisted, err := s.getUserProviderTransactional(txn, id)
 		if err != nil {
 			return err

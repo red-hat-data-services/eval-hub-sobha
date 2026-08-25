@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,12 +11,13 @@ import (
 	"github.com/eval-hub/eval-hub/internal/eval_hub/common"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/constants"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/executioncontext"
-	"github.com/eval-hub/eval-hub/internal/eval_hub/http_wrappers"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/httpwrappers"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/serialization"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
 	"github.com/eval-hub/eval-hub/internal/logging"
 	"github.com/eval-hub/eval-hub/pkg/api"
+	jsonpatch "gopkg.in/evanphx/json-patch.v4"
 )
 
 var (
@@ -42,10 +44,14 @@ var (
 		{Path: "/runtime", Op: api.PatchOpReplace, Prefix: true},
 
 		{Path: "/benchmarks", Op: api.PatchOpReplace, Prefix: true},
+
+		{Path: "/agent", Op: api.PatchOpAdd, Prefix: true},
+		{Path: "/agent", Op: api.PatchOpRemove, Prefix: true},
+		{Path: "/agent", Op: api.PatchOpReplace, Prefix: true},
 	}
 )
 
-func (h *Handlers) HandleCreateProvider(ctx *executioncontext.ExecutionContext, req http_wrappers.RequestWrapper, w http_wrappers.ResponseWrapper) {
+func (h *Handlers) HandleCreateProvider(ctx *executioncontext.ExecutionContext, req httpwrappers.RequestWrapper, w httpwrappers.ResponseWrapper) {
 	storage := h.storage.WithLogger(ctx.Logger).WithContext(ctx.Ctx).WithTenant(ctx.Tenant).WithOwner(ctx.User)
 
 	logging.LogRequestStarted(ctx)
@@ -103,7 +109,7 @@ func (h *Handlers) HandleCreateProvider(ctx *executioncontext.ExecutionContext, 
 }
 
 // HandleListProviders handles GET /api/v1/evaluations/providers
-func (h *Handlers) HandleListProviders(ctx *executioncontext.ExecutionContext, req http_wrappers.RequestWrapper, w http_wrappers.ResponseWrapper) {
+func (h *Handlers) HandleListProviders(ctx *executioncontext.ExecutionContext, req httpwrappers.RequestWrapper, w httpwrappers.ResponseWrapper) {
 	storage := h.storage.WithLogger(ctx.Logger).WithContext(ctx.Ctx).WithTenant(ctx.Tenant).WithOwner(ctx.User)
 
 	var ofilter *abstractions.QueryFilter
@@ -149,6 +155,9 @@ func (h *Handlers) HandleListProviders(ctx *executioncontext.ExecutionContext, r
 		return
 	}
 
+	var count int
+	var totalCount int
+
 	_ = h.withSpan(
 		ctx,
 		func(runtimeCtx context.Context) error {
@@ -175,29 +184,33 @@ func (h *Handlers) HandleListProviders(ctx *executioncontext.ExecutionContext, r
 				Items: providers.Items,
 			}
 
-			w.WriteJSON(result, 200)
+			count = len(providers.Items)
+			totalCount = providers.TotalCount
+			w.WriteJSON(result, 200, "count", strconv.Itoa(count), "total_count", strconv.Itoa(totalCount))
 			return nil
 		},
 		"storage",
 		"list-providers",
+		"count", strconv.Itoa(count),
+		"total_count", strconv.Itoa(totalCount),
 	)
 }
 
-func (h *Handlers) HandleGetProvider(ctx *executioncontext.ExecutionContext, req http_wrappers.RequestWrapper, w http_wrappers.ResponseWrapper) {
+func (h *Handlers) HandleGetProvider(ctx *executioncontext.ExecutionContext, req httpwrappers.RequestWrapper, w httpwrappers.ResponseWrapper) {
 	storage := h.storage.WithLogger(ctx.Logger).WithContext(ctx.Ctx).WithTenant(ctx.Tenant).WithOwner(ctx.User)
 
 	logging.LogRequestStarted(ctx)
 
-	providerId := req.PathValue(constants.PATH_PARAMETER_PROVIDER_ID)
-	if providerId == "" {
-		w.Error(serviceerrors.NewServiceError(messages.MissingPathParameter, "ParameterName", constants.PATH_PARAMETER_PROVIDER_ID), ctx.RequestID)
+	providerID := req.PathValue(constants.PathParameterProviderID)
+	if providerID == "" {
+		w.Error(serviceerrors.NewServiceError(messages.MissingPathParameter, "ParameterName", constants.PathParameterProviderID), ctx.RequestID)
 		return
 	}
 
 	_ = h.withSpan(
 		ctx,
 		func(runtimeCtx context.Context) error {
-			provider, err := storage.WithContext(runtimeCtx).GetProvider(providerId)
+			provider, err := storage.WithContext(runtimeCtx).GetProvider(providerID)
 			if err != nil {
 				w.Error(err, ctx.RequestID)
 				return err
@@ -207,18 +220,18 @@ func (h *Handlers) HandleGetProvider(ctx *executioncontext.ExecutionContext, req
 		},
 		"storage",
 		"get-provider",
-		"provider.id", providerId,
+		"provider.id", providerID,
 	)
 }
 
-func (h *Handlers) HandleUpdateProvider(ctx *executioncontext.ExecutionContext, req http_wrappers.RequestWrapper, w http_wrappers.ResponseWrapper) {
+func (h *Handlers) HandleUpdateProvider(ctx *executioncontext.ExecutionContext, req httpwrappers.RequestWrapper, w httpwrappers.ResponseWrapper) {
 	storage := h.storage.WithLogger(ctx.Logger).WithContext(ctx.Ctx).WithTenant(ctx.Tenant).WithOwner(ctx.User)
 
 	logging.LogRequestStarted(ctx)
 
-	providerId := req.PathValue(constants.PATH_PARAMETER_PROVIDER_ID)
-	if providerId == "" {
-		w.Error(serviceerrors.NewServiceError(messages.MissingPathParameter, "ParameterName", constants.PATH_PARAMETER_PROVIDER_ID), ctx.RequestID)
+	providerID := req.PathValue(constants.PathParameterProviderID)
+	if providerID == "" {
+		w.Error(serviceerrors.NewServiceError(messages.MissingPathParameter, "ParameterName", constants.PathParameterProviderID), ctx.RequestID)
 		return
 	}
 
@@ -236,7 +249,7 @@ func (h *Handlers) HandleUpdateProvider(ctx *executioncontext.ExecutionContext, 
 		},
 		"validation",
 		"validate-provider-update",
-		"provider.id", providerId,
+		"provider.id", providerID,
 	)
 	if err != nil {
 		w.Error(err, ctx.RequestID)
@@ -246,7 +259,7 @@ func (h *Handlers) HandleUpdateProvider(ctx *executioncontext.ExecutionContext, 
 	_ = h.withSpan(
 		ctx,
 		func(runtimeCtx context.Context) error {
-			provider, err := storage.WithContext(runtimeCtx).UpdateProvider(providerId, request)
+			provider, err := storage.WithContext(runtimeCtx).UpdateProvider(providerID, request)
 			if err != nil {
 				w.Error(err, ctx.RequestID)
 				return err
@@ -256,18 +269,18 @@ func (h *Handlers) HandleUpdateProvider(ctx *executioncontext.ExecutionContext, 
 		},
 		"storage",
 		"update-provider",
-		"provider.id", providerId,
+		"provider.id", providerID,
 	)
 }
 
-func (h *Handlers) HandlePatchProvider(ctx *executioncontext.ExecutionContext, req http_wrappers.RequestWrapper, w http_wrappers.ResponseWrapper) {
+func (h *Handlers) HandlePatchProvider(ctx *executioncontext.ExecutionContext, req httpwrappers.RequestWrapper, w httpwrappers.ResponseWrapper) {
 	storage := h.storage.WithLogger(ctx.Logger).WithContext(ctx.Ctx).WithTenant(ctx.Tenant).WithOwner(ctx.User)
 
 	logging.LogRequestStarted(ctx)
 
-	providerId := req.PathValue(constants.PATH_PARAMETER_PROVIDER_ID)
-	if providerId == "" {
-		w.Error(serviceerrors.NewServiceError(messages.MissingPathParameter, "ParameterName", constants.PATH_PARAMETER_PROVIDER_ID), ctx.RequestID)
+	providerID := req.PathValue(constants.PathParameterProviderID)
+	if providerID == "" {
+		w.Error(serviceerrors.NewServiceError(messages.MissingPathParameter, "ParameterName", constants.PathParameterProviderID), ctx.RequestID)
 		return
 	}
 
@@ -286,11 +299,11 @@ func (h *Handlers) HandlePatchProvider(ctx *executioncontext.ExecutionContext, r
 			if err := h.verifyPatches(runtimeCtx, patches, allowedProviderPatches); err != nil {
 				return err
 			}
-			return nil
+			return h.validatePatchedProviderConfig(ctx.WithContext(runtimeCtx), storage, providerID, patches)
 		},
 		"validation",
 		"validate-provider-patch",
-		"provider.id", providerId,
+		"provider.id", providerID,
 	)
 	if err != nil {
 		w.Error(err, ctx.RequestID)
@@ -300,7 +313,7 @@ func (h *Handlers) HandlePatchProvider(ctx *executioncontext.ExecutionContext, r
 	_ = h.withSpan(
 		ctx,
 		func(runtimeCtx context.Context) error {
-			provider, err := storage.WithContext(runtimeCtx).PatchProvider(providerId, &patches)
+			provider, err := storage.WithContext(runtimeCtx).PatchProvider(providerID, &patches)
 			if err != nil {
 				w.Error(err, ctx.RequestID)
 				return err
@@ -310,18 +323,50 @@ func (h *Handlers) HandlePatchProvider(ctx *executioncontext.ExecutionContext, r
 		},
 		"storage",
 		"patch-provider",
-		"provider.id", providerId,
+		"provider.id", providerID,
 	)
 }
 
-func (h *Handlers) HandleDeleteProvider(ctx *executioncontext.ExecutionContext, req http_wrappers.RequestWrapper, w http_wrappers.ResponseWrapper) {
+func (h *Handlers) validatePatchedProviderConfig(ctx *executioncontext.ExecutionContext, storage abstractions.Storage, providerID string, patches api.Patch) error {
+	existing, err := storage.GetProvider(providerID)
+	if err != nil {
+		return err
+	}
+	configJSON, err := json.Marshal(existing.ProviderConfig)
+	if err != nil {
+		return serviceerrors.NewServiceError(messages.InternalServerError, "Error", err.Error())
+	}
+	patchedJSON, err := applyJSONPatches(configJSON, &patches)
+	if err != nil {
+		return serviceerrors.NewServiceError(messages.InvalidJSONRequest, "Error", err.Error())
+	}
+	merged := &api.ProviderConfig{}
+	return serialization.Unmarshal(h.validate, ctx, patchedJSON, merged)
+}
+
+func applyJSONPatches(doc []byte, patches *api.Patch) ([]byte, error) {
+	if patches == nil || len(*patches) == 0 {
+		return doc, nil
+	}
+	patchesJSON, err := json.Marshal(patches)
+	if err != nil {
+		return nil, err
+	}
+	patch, err := jsonpatch.DecodePatch(patchesJSON)
+	if err != nil {
+		return nil, err
+	}
+	return patch.Apply(doc)
+}
+
+func (h *Handlers) HandleDeleteProvider(ctx *executioncontext.ExecutionContext, req httpwrappers.RequestWrapper, w httpwrappers.ResponseWrapper) {
 	storage := h.storage.WithLogger(ctx.Logger).WithContext(ctx.Ctx).WithTenant(ctx.Tenant).WithOwner(ctx.User)
 
 	logging.LogRequestStarted(ctx)
 
-	providerId := req.PathValue(constants.PATH_PARAMETER_PROVIDER_ID)
-	if providerId == "" {
-		err := serviceerrors.NewServiceError(messages.MissingPathParameter, "ParameterName", constants.PATH_PARAMETER_PROVIDER_ID)
+	providerID := req.PathValue(constants.PathParameterProviderID)
+	if providerID == "" {
+		err := serviceerrors.NewServiceError(messages.MissingPathParameter, "ParameterName", constants.PathParameterProviderID)
 		w.Error(err, ctx.RequestID)
 		return
 	}
@@ -329,7 +374,7 @@ func (h *Handlers) HandleDeleteProvider(ctx *executioncontext.ExecutionContext, 
 	_ = h.withSpan(
 		ctx,
 		func(runtimeCtx context.Context) error {
-			err := storage.WithContext(runtimeCtx).DeleteProvider(providerId)
+			err := storage.WithContext(runtimeCtx).DeleteProvider(providerID)
 			if err != nil {
 				w.Error(err, ctx.RequestID)
 				return err
@@ -339,6 +384,6 @@ func (h *Handlers) HandleDeleteProvider(ctx *executioncontext.ExecutionContext, 
 		},
 		"storage",
 		"delete-provider",
-		"provider.id", providerId,
+		"provider.id", providerID,
 	)
 }

@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
@@ -11,7 +13,7 @@ import (
 
 type contextKeyAuthInput struct{}
 
-// ContextWithAuthInput returns a context that carries authInput for the reverse proxy Director.
+// ContextWithAuthInput returns a context that carries authInput for the reverse proxy Rewrite hook.
 func ContextWithAuthInput(ctx context.Context, authInput AuthTokenInput) context.Context {
 	return context.WithValue(ctx, contextKeyAuthInput{}, authInput)
 }
@@ -63,23 +65,6 @@ func clientScheme(r *http.Request) string {
 	return "http"
 }
 
-// headersForLog returns a copy of h suitable for logging, with Authorization values obfuscated.
-func headersForLog(h http.Header) http.Header {
-	out := h.Clone()
-	if v := out.Get("Authorization"); v != "" {
-		if strings.HasPrefix(v, "Bearer ") {
-			out.Set("Authorization", "Bearer ***")
-		} else if strings.HasPrefix(v, "Basic ") {
-			out.Set("Authorization", "Basic ***")
-		} else {
-			out.Set("Authorization", "***")
-		}
-	} else {
-		out.Set("Authorization", "Empty")
-	}
-	return out
-}
-
 // roundTripperFromClient adapts *http.Client to http.RoundTripper so ReverseProxy can use client's Transport, timeout, etc.
 type roundTripperFromClient struct {
 	client *http.Client
@@ -101,45 +86,87 @@ func SetAuthHeader(req *http.Request, token string) {
 	req.Header.Set("Authorization", token)
 }
 
+// proxyModifyResponse returns a ModifyResponse callback that logs the upstream response.
+func proxyModifyResponse(logger *slog.Logger, msg string) func(*http.Response) error {
+	return func(resp *http.Response) error {
+		if resp.Request != nil {
+			l := loggerForRequest(logger, resp.Request)
+			attrs := []any{"method", resp.Request.Method, "url", resp.Request.URL.String(), "status", resp.StatusCode}
+			switch {
+			case resp.StatusCode >= 500:
+				l.Error(msg, attrs...)
+			case resp.StatusCode >= 400:
+				l.Warn(msg, attrs...)
+			default:
+				l.Info(msg, attrs...)
+			}
+		}
+		return nil
+	}
+}
+
+// proxyErrorHandler returns an ErrorHandler callback that logs and returns 502 Bad Gateway.
+func proxyErrorHandler(logger *slog.Logger, msg string) func(http.ResponseWriter, *http.Request, error) {
+	return func(w http.ResponseWriter, req *http.Request, err error) {
+		loggerForRequest(logger, req).Error(msg,
+			"method", req.Method, "url", req.URL.String(), "error", err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+	}
+}
+
+// newSyntheticResponse builds an *http.Response locally without forwarding to any upstream.
+// The response includes the request ID from X-Global-Transaction-Id (or a new UUID).
+func newSyntheticResponse(req *http.Request, statusCode int, body io.Reader) *http.Response {
+	header := make(http.Header)
+	header.Set(globalTransactionIDHeader, getOrCreateRequestID(req))
+	return &http.Response{
+		StatusCode: statusCode,
+		Status:     fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
+		Body:       io.NopCloser(body),
+		Header:     header,
+		Request:    req,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+	}
+}
+
 // NewReverseProxy returns an httputil.ReverseProxy that forwards to target using client.
 // Per-request auth is read from the request context (ContextWithAuthInput). Logger is used for request/response logging.
 // If modifyResponse is non-nil, it runs before the built-in response log (same contract as httputil.ReverseProxy.ModifyResponse).
 // The returned proxy is safe to reuse for many requests.
 func NewReverseProxy(target *url.URL, client *http.Client, logger *slog.Logger, modifyResponse func(*http.Response) error) *httputil.ReverseProxy {
 	transport := &roundTripperFromClient{client: client}
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.Transport = transport
+	proxy := &httputil.ReverseProxy{Transport: transport}
 
-	proxy.Director = func(req *http.Request) {
-		req.URL.Scheme = target.Scheme
-		req.URL.Host = target.Host
-		req.Host = target.Host
-		req.RequestURI = "" // required for client requests
-		// Content-Type and X-Tenant are already on req (copied from incoming by ReverseProxy)
-		authInput, ok := AuthInputFromContext(req.Context())
+	proxy.Rewrite = func(pr *httputil.ProxyRequest) {
+		pr.SetURL(target)
+		pr.Out.RequestURI = "" // required for client requests
+		// Content-Type and X-Tenant are already on Out (copied from inbound by ReverseProxy)
+		reqID := getOrCreateRequestID(pr.In)
+		pr.Out.Header.Set(globalTransactionIDHeader, reqID)
+		reqLog := logger.With("request_id", reqID)
+		authInput, ok := AuthInputFromContext(pr.In.Context())
 		if ok {
-			authToken := ResolveAuthToken(logger, authInput)
-			SetAuthHeader(req, authToken)
+			authToken := ResolveAuthToken(reqLog, authInput)
+			SetAuthHeader(pr.Out, authToken)
 		}
-		logger.Info("Proxying request", "method", req.Method, "url", req.URL.String(), "headers", headersForLog(req.Header))
+		// Do not log request headers: CodeQL treats http.Header as sensitive even when
+		// Authorization is masked (go/clear-text-logging).
+		reqLog.Info("Proxying request", "method", pr.Out.Method, "url", pr.Out.URL.String())
 	}
 
+	baseModify := proxyModifyResponse(logger, "Response from proxy")
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		if modifyResponse != nil {
 			if err := modifyResponse(resp); err != nil {
 				return err
 			}
 		}
-		if resp.Request != nil {
-			logger.Info("Response from proxy", "method", resp.Request.Method, "url", resp.Request.URL.String(), "status", resp.StatusCode)
-		}
-		return nil
+		return baseModify(resp)
 	}
 
-	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
-		logger.Error("Error proxying request", "method", req.Method, "url", req.URL.String(), "error", err)
-		http.Error(w, err.Error(), http.StatusBadGateway)
-	}
+	proxy.ErrorHandler = proxyErrorHandler(logger, "Error proxying request")
 
 	return proxy
 }

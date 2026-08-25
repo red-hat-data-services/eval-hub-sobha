@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/handlers"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/runtimes/shared"
 	"github.com/eval-hub/eval-hub/pkg/api"
 )
@@ -55,7 +57,8 @@ func (f *fakeStorage) UpdateEvaluationJobStatus(_ string, _ api.OverallState, _ 
 	f.called = true
 	return nil
 }
-func (f *fakeStorage) CreateCollection(_ *api.CollectionResource) error { return nil }
+func (f *fakeStorage) UpdateEvaluationJobResolvedSHA(_ string, _ int, _ string) error { return nil }
+func (f *fakeStorage) CreateCollection(_ *api.CollectionResource) error               { return nil }
 func (f *fakeStorage) GetCollection(id string) (*api.CollectionResource, error) {
 	if cr, ok := f.collectionConfigs[id]; ok {
 		return &cr, nil
@@ -72,7 +75,10 @@ func (f *fakeStorage) UpdateCollection(_ string, _ *api.CollectionConfig) (*api.
 	return nil, nil
 }
 func (f *fakeStorage) DeleteCollection(_ string) error { return nil }
-func (f *fakeStorage) Close() error                    { return nil }
+func (f *fakeStorage) LoadSystemResources(_ map[string]api.CollectionResource, _ map[string]api.ProviderResource) error {
+	return nil
+}
+func (f *fakeStorage) Close() error { return nil }
 
 func (f *fakeStorage) CreateProvider(_ *api.ProviderResource) error { return nil }
 func (f *fakeStorage) GetProvider(id string) (*api.ProviderResource, error) {
@@ -123,7 +129,7 @@ func discardLogger() *slog.Logger {
 }
 
 func newTracker() jobTracker {
-	return &pidTracker{pids: make(map[string][]int)}
+	return &pidTracker{pids: make(map[string][]int), cancelled: make(map[string]bool)}
 }
 
 // testContext returns a context with a 10-second deadline tied to t.Cleanup.
@@ -141,11 +147,11 @@ func sampleEvaluation(providerID string) *api.EvaluationJobResource {
 			Resource: api.Resource{ID: "job-1"},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model.example",
 				Name: "model-1",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref:        api.Ref{ID: "bench-1"},
 					ProviderID: providerID,
@@ -187,7 +193,7 @@ func localJobDir(jobID string, benchmarkIndex int, providerID, benchmarkID strin
 func cleanupDir(t *testing.T, jobID string) {
 	t.Helper()
 	t.Cleanup(func() {
-		os.RemoveAll(filepath.Join(localJobsBaseDir, jobID))
+		_ = os.RemoveAll(filepath.Join(localJobsBaseDir, jobID))
 	})
 }
 
@@ -213,8 +219,56 @@ func TestLocalRuntimeName(t *testing.T) {
 	}
 }
 
+func TestLocalRuntimeValidateHardwareProfiles(t *testing.T) {
+	rt := &LocalRuntime{tracker: newTracker()}
+	err := rt.ValidateHardwareProfiles([]api.EvaluationBenchmarkConfig{{
+		Ref:        api.Ref{ID: "bench-1"},
+		ProviderID: "provider-1",
+		HardwareConfig: &api.BenchmarkHardwareConfig{
+			HardwareProfileName: "any-profile",
+		},
+	}})
+	if err != nil {
+		t.Fatalf("local runtime should skip hardware profile validation, got %v", err)
+	}
+}
+
+func TestBuildCallbackURL(t *testing.T) {
+	tests := []struct {
+		name   string
+		config *config.Config
+		want   *string
+	}{
+		{name: "nil config", config: nil, want: nil},
+		{name: "nil service", config: &config.Config{}, want: nil},
+		{name: "zero port", config: &config.Config{Service: &config.ServiceConfig{Port: 0}}, want: nil},
+		{name: "host and port", config: &config.Config{Service: &config.ServiceConfig{Host: "myhost", Port: 9090}}, want: strPtr("http://myhost:9090")},
+		{name: "empty host defaults to localhost", config: &config.Config{Service: &config.ServiceConfig{Port: 8080}}, want: strPtr("http://localhost:8080")},
+		{name: "tls enabled", config: &config.Config{Service: &config.ServiceConfig{Host: "myhost", Port: 443, TLSCertFile: "/cert", TLSKeyFile: "/key"}}, want: strPtr("https://myhost:443")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildCallbackURL(tc.config)
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("expected nil, got %q", *got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("expected %q, got nil", *tc.want)
+			}
+			if *got != *tc.want {
+				t.Fatalf("expected %q, got %q", *tc.want, *got)
+			}
+		})
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
 func TestNewLocalRuntime(t *testing.T) {
-	rt, err := NewLocalRuntime(discardLogger())
+	rt, err := NewLocalRuntime(discardLogger(), nil)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -239,7 +293,7 @@ func TestRunEvaluationJobWritesJobSpec(t *testing.T) {
 
 	storage := &fakeStorage{providerConfigs: providers}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -292,8 +346,8 @@ func TestRunEvaluationJobPassesEnvVar(t *testing.T) {
 	outputFile := filepath.Join(dirName, "env_output.txt")
 	sentinelPath := filepath.Join(dirName, "done")
 
-	// Command writes EVALHUB_JOB_SPEC_PATH and TEST_VAR to output file
-	command := fmt.Sprintf("sh -c 'echo $EVALHUB_JOB_SPEC_PATH > %s && echo $TEST_VAR >> %s && touch %s'", outputFile, outputFile, sentinelPath)
+	// Command writes EVALHUB_JOB_SPEC_PATH, TEST_VAR, and EVALHUB_MODE to output file
+	command := fmt.Sprintf("sh -c 'echo $EVALHUB_JOB_SPEC_PATH > %s && echo $TEST_VAR >> %s && echo $EVALHUB_MODE >> %s && touch %s'", outputFile, outputFile, outputFile, sentinelPath)
 	providers := sampleLocalProviders(providerID, command)
 
 	rt := &LocalRuntime{
@@ -304,7 +358,7 @@ func TestRunEvaluationJobPassesEnvVar(t *testing.T) {
 
 	storage := &fakeStorage{providerConfigs: providers}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -329,16 +383,19 @@ func TestRunEvaluationJobPassesEnvVar(t *testing.T) {
 		t.Fatal("expected env output, got empty file")
 	}
 
-	// Parse the two lines
+	// Parse the three lines
 	lines := strings.Split(output, "\n")
-	if len(lines) < 2 {
-		t.Fatalf("expected at least 2 lines in env output, got %d: %q", len(lines), output)
+	if len(lines) < 3 {
+		t.Fatalf("expected at least 3 lines in env output, got %d: %q", len(lines), output)
 	}
 	if lines[0] != absExpectedPath {
 		t.Fatalf("expected EVALHUB_JOB_SPEC_PATH=%q, got %q", absExpectedPath, lines[0])
 	}
 	if lines[1] != "test_value" {
 		t.Fatalf("expected TEST_VAR=%q, got %q", "test_value", lines[1])
+	}
+	if lines[2] != "local" {
+		t.Fatalf("EVALHUB_MODE = %q, want local", lines[2])
 	}
 }
 
@@ -381,7 +438,7 @@ func TestRunEvaluationJobProviderNotFound(t *testing.T) {
 		tracker: newTracker(),
 	}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -401,6 +458,9 @@ func TestRunEvaluationJobProviderNotFound(t *testing.T) {
 		}
 		if !strings.Contains(runStatus.BenchmarkStatusEvent.ErrorMessage.Message, "not found") {
 			t.Fatalf("expected error message to contain %q, got %q", "not found", runStatus.BenchmarkStatusEvent.ErrorMessage.Message)
+		}
+		if runStatus.BenchmarkStatusEvent.ErrorMessage.MessageOrigin != api.MessageOriginServer {
+			t.Fatalf("expected server error origin, got %q", runStatus.BenchmarkStatusEvent.ErrorMessage.MessageOrigin)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for failed benchmark status update")
@@ -433,7 +493,7 @@ func TestRunEvaluationJobMissingLocalCommand(t *testing.T) {
 		tracker: newTracker(),
 	}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -472,7 +532,7 @@ func TestRunEvaluationJobMissingLocalCommand(t *testing.T) {
 
 	storage2 := &fakeStorage{logger: logger, ctx: tctx, runStatusChan: statusCh2, providerConfigs: providers}
 
-	benchmarks, err = handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err = handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -519,7 +579,7 @@ func TestRunEvaluationJobProcessFailureNoCallback(t *testing.T) {
 	storage := &fakeStorage{logger: logger, ctx: tctx, runStatusChan: statusCh, providerConfigs: providers}
 	var store abstractions.Storage = storage
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -564,7 +624,7 @@ func TestRunEvaluationJobCancelledNoFailure(t *testing.T) {
 	storage := &fakeStorage{logger: logger, ctx: tctx, runStatusChan: statusCh, providerConfigs: providers}
 	var store abstractions.Storage = storage
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -595,7 +655,7 @@ func TestRunEvaluationJobMultipleBenchmarks(t *testing.T) {
 	providerID := "provider-1"
 	evaluation := sampleEvaluation(providerID)
 	// Add a second benchmark
-	evaluation.Benchmarks = append(evaluation.Benchmarks, api.BenchmarkConfig{
+	evaluation.Benchmarks = append(evaluation.Benchmarks, api.EvaluationBenchmarkConfig{
 		Ref:        api.Ref{ID: "bench-2"},
 		ProviderID: providerID,
 		Parameters: map[string]any{"baz": "qux"},
@@ -623,7 +683,7 @@ func TestRunEvaluationJobMultipleBenchmarks(t *testing.T) {
 
 	storage := &fakeStorage{logger: logger, ctx: tctx, providerConfigs: providers}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -676,7 +736,7 @@ func TestRunEvaluationJobMultipleBenchmarksPartialFailure(t *testing.T) {
 	providerID := "provider-1"
 	evaluation := sampleEvaluation(providerID)
 	// Add a second benchmark with a non-existent provider
-	evaluation.Benchmarks = append(evaluation.Benchmarks, api.BenchmarkConfig{
+	evaluation.Benchmarks = append(evaluation.Benchmarks, api.EvaluationBenchmarkConfig{
 		Ref:        api.Ref{ID: "bench-2"},
 		ProviderID: "no-such-provider",
 	})
@@ -698,7 +758,7 @@ func TestRunEvaluationJobMultipleBenchmarksPartialFailure(t *testing.T) {
 		tracker: newTracker(),
 	}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -733,20 +793,20 @@ func TestRunEvaluationJobCallbackURL(t *testing.T) {
 	providers := sampleLocalProviders(providerID, fmt.Sprintf("touch %s", sentinelPath))
 	cleanupDir(t, "job-1")
 
-	t.Setenv("SERVICE_URL", "http://localhost:8080")
-
 	tctx := testContext(t)
 	logger := discardLogger()
 
+	callbackURL := "http://localhost:8080"
 	rt := &LocalRuntime{
-		logger:  logger,
-		ctx:     tctx,
-		tracker: newTracker(),
+		logger:      logger,
+		ctx:         tctx,
+		tracker:     newTracker(),
+		callbackURL: &callbackURL,
 	}
 
 	storage := &fakeStorage{logger: logger, ctx: tctx, providerConfigs: providers}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -784,9 +844,6 @@ func TestRunEvaluationJobCallbackURLNotSet(t *testing.T) {
 	providers := sampleLocalProviders(providerID, fmt.Sprintf("touch %s", sentinelPath))
 	cleanupDir(t, "job-1")
 
-	// Ensure SERVICE_URL is not set
-	t.Setenv("SERVICE_URL", "")
-
 	tctx := testContext(t)
 	logger := discardLogger()
 
@@ -798,7 +855,7 @@ func TestRunEvaluationJobCallbackURLNotSet(t *testing.T) {
 
 	storage := &fakeStorage{logger: logger, ctx: tctx, providerConfigs: providers}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -844,7 +901,7 @@ func TestRunEvaluationJobCreatesLogFile(t *testing.T) {
 
 	storage := &fakeStorage{logger: logger, ctx: tctx, providerConfigs: providers}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -868,6 +925,467 @@ func TestRunEvaluationJobCreatesLogFile(t *testing.T) {
 	}
 	if !strings.Contains(content, "hello-stderr") {
 		t.Fatalf("expected log file to contain stderr output, got %q", content)
+	}
+}
+
+// runSidecarEvalJob sets up a local runtime with sidecar enabled, runs an evaluation
+// job with model auth, and returns the benchmark output directory path.
+func runSidecarEvalJob(t *testing.T) string {
+	t.Helper()
+	providerID := "provider-1"
+	evaluation := sampleEvaluation(providerID)
+	evaluation.Model.Auth = &api.ModelAuth{SecretRef: "file:///home/user1/model-auth"}
+	dirName := localJobDir("job-1", 0, providerID, "bench-1")
+	sentinelPath := filepath.Join(dirName, "done")
+	providers := sampleLocalProviders(providerID, fmt.Sprintf("touch %s", sentinelPath))
+	cleanupDir(t, "job-1")
+
+	cfg := &config.Config{
+		Service: &config.ServiceConfig{Port: 8080},
+		Sidecar: &config.SidecarConfig{LocalMode: true, BaseURL: "http://localhost:8082"},
+	}
+	rt, _ := NewLocalRuntime(discardLogger(), cfg)
+	rt = rt.WithContext(testContext(t))
+
+	storage := &fakeStorage{providerConfigs: providers}
+
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
+	if err != nil {
+		t.Fatalf("failed to resolve benchmarks: %v", err)
+	}
+
+	err = rt.RunEvaluationJob(evaluation, benchmarks, storage)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	waitForFile(t, sentinelPath, 5*time.Second)
+	return dirName
+}
+
+func TestRunEvaluationJobWithSidecarWritesSidecarJobInfo(t *testing.T) {
+	runSidecarEvalJob(t)
+
+	sidecarInfoPath := filepath.Join(localJobsBaseDir, "job-1", shared.SidecarJobInfoFileName)
+	data, err := os.ReadFile(sidecarInfoPath)
+	if err != nil {
+		t.Fatalf("expected sidecar-job-info.json to exist, got %v", err)
+	}
+
+	var info shared.SidecarJobInfo
+	if err := json.Unmarshal(data, &info); err != nil {
+		t.Fatalf("expected valid JSON, got %v", err)
+	}
+
+	if info.Model == nil {
+		t.Fatal("expected model config, got nil")
+	}
+	if info.Model.URL != "http://model.example" {
+		t.Fatalf("expected model URL %q, got %q", "http://model.example", info.Model.URL)
+	}
+	if info.Model.AuthSecretMountPath != "file:///home/user1/model-auth" {
+		t.Fatalf("expected auth path %q, got %q", "file:///home/user1/model-auth", info.Model.AuthSecretMountPath)
+	}
+	if info.Model.HTTPTimeout != shared.DefaultModelHTTPTimeout {
+		t.Fatalf("expected timeout %v, got %v", shared.DefaultModelHTTPTimeout, info.Model.HTTPTimeout)
+	}
+}
+
+func TestRunEvaluationJobWithSidecarRewritesJobSpec(t *testing.T) {
+	dirName := runSidecarEvalJob(t)
+
+	jobSpecPath := filepath.Join(dirName, "meta", "job.json")
+	data, err := os.ReadFile(jobSpecPath)
+	if err != nil {
+		t.Fatalf("expected job.json to exist, got %v", err)
+	}
+
+	var spec shared.JobSpec
+	if err := json.Unmarshal(data, &spec); err != nil {
+		t.Fatalf("expected valid JSON, got %v", err)
+	}
+
+	expectedModelURL := "http://localhost:8082/model/job-1"
+	if spec.Model.URL != expectedModelURL {
+		t.Fatalf("expected model URL %q, got %q", expectedModelURL, spec.Model.URL)
+	}
+
+	sidecarURL := "http://localhost:8082"
+	if spec.CallbackURL == nil {
+		t.Fatal("expected callback_url to be set, got nil")
+	}
+	if *spec.CallbackURL != sidecarURL {
+		t.Fatalf("expected callback_url %q, got %q", sidecarURL, *spec.CallbackURL)
+	}
+
+	if spec.Model.Auth == nil {
+		t.Fatal("expected model auth to be set, got nil")
+	}
+	if spec.Model.Auth.SecretRef != "file:///home/user1/model-auth" {
+		t.Fatalf("expected auth secret_ref %q, got %q", "file:///home/user1/model-auth", spec.Model.Auth.SecretRef)
+	}
+}
+
+func TestRunEvaluationJobWithSidecarModelDefaults(t *testing.T) {
+	providerID := "provider-1"
+	evaluation := sampleEvaluation(providerID)
+	evaluation.Model.Auth = &api.ModelAuth{SecretRef: "file:///home/user1/model-auth"}
+	dirName := localJobDir("job-1", 0, providerID, "bench-1")
+	sentinelPath := filepath.Join(dirName, "done")
+	providers := sampleLocalProviders(providerID, fmt.Sprintf("touch %s", sentinelPath))
+	cleanupDir(t, "job-1")
+
+	customTimeout := 120 * time.Second
+	cfg := &config.Config{
+		Service: &config.ServiceConfig{Port: 8080},
+		Sidecar: &config.SidecarConfig{
+			LocalMode: true,
+			BaseURL:   "http://localhost:8082",
+			Model:     &config.SidecarModelConfig{HTTPTimeout: customTimeout},
+		},
+	}
+	rt, err := NewLocalRuntime(discardLogger(), cfg)
+	if err != nil {
+		t.Fatalf("NewLocalRuntime failed: %v", err)
+	}
+	rt = rt.WithContext(testContext(t))
+
+	storage := &fakeStorage{providerConfigs: providers}
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
+	if err != nil {
+		t.Fatalf("failed to resolve benchmarks: %v", err)
+	}
+
+	err = rt.RunEvaluationJob(evaluation, benchmarks, storage)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	waitForFile(t, sentinelPath, 5*time.Second)
+
+	sidecarInfoPath := filepath.Join(localJobsBaseDir, "job-1", shared.SidecarJobInfoFileName)
+	data, err := os.ReadFile(sidecarInfoPath)
+	if err != nil {
+		t.Fatalf("expected sidecar-job-info.json to exist, got %v", err)
+	}
+
+	var info shared.SidecarJobInfo
+	if err := json.Unmarshal(data, &info); err != nil {
+		t.Fatalf("expected valid JSON, got %v", err)
+	}
+
+	if info.Model == nil {
+		t.Fatal("expected model config, got nil")
+	}
+	if info.Model.HTTPTimeout != customTimeout {
+		t.Fatalf("expected timeout %v, got %v", customTimeout, info.Model.HTTPTimeout)
+	}
+}
+
+func TestRunEvaluationJobSidecarRewriteError(t *testing.T) {
+	providerID := "provider-1"
+	evaluation := sampleEvaluation(providerID)
+	cleanupDir(t, "job-1")
+
+	tctx := testContext(t)
+	logger := discardLogger()
+	statusCh := make(chan *api.StatusEvent, 1)
+	providers := sampleLocalProviders(providerID, "true")
+
+	rt := &LocalRuntime{
+		logger:         logger,
+		ctx:            tctx,
+		tracker:        newTracker(),
+		sidecarBaseURL: "/no-host",
+	}
+
+	storage := &fakeStorage{logger: logger, ctx: tctx, runStatusChan: statusCh, providerConfigs: providers}
+
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
+	if err != nil {
+		t.Fatalf("failed to resolve benchmarks: %v", err)
+	}
+
+	err = rt.RunEvaluationJob(evaluation, benchmarks, storage)
+	if err != nil {
+		t.Fatalf("expected no synchronous error, got %v", err)
+	}
+
+	select {
+	case runStatus := <-statusCh:
+		if runStatus == nil {
+			t.Fatal("expected run status, got nil")
+		}
+		if runStatus.BenchmarkStatusEvent.Status != api.StateFailed {
+			t.Fatalf("expected status %q, got %q", api.StateFailed, runStatus.BenchmarkStatusEvent.Status)
+		}
+		if !strings.Contains(runStatus.BenchmarkStatusEvent.ErrorMessage.Message, "rewrite model URL for sidecar") {
+			t.Fatalf("expected error about sidecar rewrite, got %q", runStatus.BenchmarkStatusEvent.ErrorMessage.Message)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for failed benchmark status update")
+	}
+}
+
+func TestRunEvaluationJobSidecarRejectsInvalidSecretRef(t *testing.T) {
+	tests := []struct {
+		name      string
+		secretRef string
+	}{
+		{"raw path", "/home/user1/model-auth"},
+		{"host without path", "file://path"},
+		{"host with path", "file://host/path"},
+		{"single slash", "file:/tmp/key"},
+		{"opaque relative", "file:tmp/key"},
+		{"empty path", "file://"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			providerID := "provider-1"
+			evaluation := sampleEvaluation(providerID)
+			evaluation.Model.Auth = &api.ModelAuth{SecretRef: tc.secretRef}
+
+			providers := sampleLocalProviders(providerID, "true")
+			cleanupDir(t, "job-1")
+
+			cfg := &config.Config{
+				Service: &config.ServiceConfig{Port: 8080},
+				Sidecar: &config.SidecarConfig{LocalMode: true, BaseURL: "http://localhost:8082"},
+			}
+			rt, err := NewLocalRuntime(discardLogger(), cfg)
+			if err != nil {
+				t.Fatalf("NewLocalRuntime failed: %v", err)
+			}
+			rt = rt.WithContext(testContext(t))
+
+			storage := &fakeStorage{providerConfigs: providers}
+
+			benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
+			if err != nil {
+				t.Fatalf("failed to resolve benchmarks: %v", err)
+			}
+
+			err = rt.RunEvaluationJob(evaluation, benchmarks, storage)
+			if err == nil {
+				t.Fatalf("expected error for secret_ref %q, got nil", tc.secretRef)
+			}
+			svcErr, ok := err.(abstractions.ServiceError)
+			if !ok {
+				t.Fatalf("expected ServiceError, got %T: %v", err, err)
+			}
+			if svcErr.MessageCode() != messages.InvalidSecretRefURI {
+				t.Fatalf("expected message code %q, got %q", messages.InvalidSecretRefURI.GetCode(), svcErr.MessageCode().GetCode())
+			}
+		})
+	}
+}
+
+func TestRunEvaluationJobSidecarRejectsMalformedURI(t *testing.T) {
+	providerID := "provider-1"
+	evaluation := sampleEvaluation(providerID)
+	evaluation.Model.Auth = &api.ModelAuth{SecretRef: "file:///%zz"}
+
+	providers := sampleLocalProviders(providerID, "true")
+	cleanupDir(t, "job-1")
+
+	cfg := &config.Config{
+		Service: &config.ServiceConfig{Port: 8080},
+		Sidecar: &config.SidecarConfig{LocalMode: true, BaseURL: "http://localhost:8082"},
+	}
+	rt, err := NewLocalRuntime(discardLogger(), cfg)
+	if err != nil {
+		t.Fatalf("NewLocalRuntime failed: %v", err)
+	}
+	rt = rt.WithContext(testContext(t))
+
+	storage := &fakeStorage{providerConfigs: providers}
+
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
+	if err != nil {
+		t.Fatalf("failed to resolve benchmarks: %v", err)
+	}
+
+	err = rt.RunEvaluationJob(evaluation, benchmarks, storage)
+	if err == nil {
+		t.Fatal("expected error for malformed URI, got nil")
+	}
+	svcErr, ok := err.(abstractions.ServiceError)
+	if !ok {
+		t.Fatalf("expected ServiceError, got %T: %v", err, err)
+	}
+	if svcErr.MessageCode() != messages.InvalidSecretRefURIParse {
+		t.Fatalf("expected message code %q, got %q", messages.InvalidSecretRefURIParse.GetCode(), svcErr.MessageCode().GetCode())
+	}
+}
+
+func TestRunEvaluationJobWithoutSidecarNoRewrite(t *testing.T) {
+	providerID := "provider-1"
+	evaluation := sampleEvaluation(providerID)
+	dirName := localJobDir("job-1", 0, providerID, "bench-1")
+	sentinelPath := filepath.Join(dirName, "done")
+	providers := sampleLocalProviders(providerID, fmt.Sprintf("touch %s", sentinelPath))
+	cleanupDir(t, "job-1")
+
+	callbackURL := "http://localhost:8080"
+	rt := &LocalRuntime{
+		logger:      discardLogger(),
+		ctx:         testContext(t),
+		tracker:     newTracker(),
+		callbackURL: &callbackURL,
+	}
+
+	storage := &fakeStorage{providerConfigs: providers}
+
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
+	if err != nil {
+		t.Fatalf("failed to resolve benchmarks: %v", err)
+	}
+
+	err = rt.RunEvaluationJob(evaluation, benchmarks, storage)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	waitForFile(t, sentinelPath, 5*time.Second)
+
+	// Verify no sidecar-job-info.json was written
+	sidecarInfoPath := filepath.Join(localJobsBaseDir, "job-1", shared.SidecarJobInfoFileName)
+	if _, err := os.Stat(sidecarInfoPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no sidecar-job-info.json when sidecar is disabled, but file exists")
+	}
+
+	// Verify job.json model URL is unchanged
+	jobSpecPath := filepath.Join(dirName, "meta", "job.json")
+	data, err := os.ReadFile(jobSpecPath)
+	if err != nil {
+		t.Fatalf("expected job.json to exist, got %v", err)
+	}
+
+	var spec shared.JobSpec
+	if err := json.Unmarshal(data, &spec); err != nil {
+		t.Fatalf("expected valid JSON, got %v", err)
+	}
+
+	if spec.Model.URL != "http://model.example" {
+		t.Fatalf("expected original model URL %q, got %q", "http://model.example", spec.Model.URL)
+	}
+
+	if spec.CallbackURL == nil || *spec.CallbackURL != callbackURL {
+		t.Fatalf("expected callback_url %q, got %v", callbackURL, spec.CallbackURL)
+	}
+}
+
+func TestNewLocalRuntimeWithSidecarConfig(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{
+		Service: &config.ServiceConfig{Port: 8080},
+		Sidecar: &config.SidecarConfig{
+			LocalMode: true,
+			BaseURL:   "http://localhost:8082",
+		},
+	}
+	rt, err := NewLocalRuntime(discardLogger(), cfg)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	lr := rt.(*LocalRuntime)
+	if lr.sidecarBaseURL != "http://localhost:8082" {
+		t.Fatalf("expected sidecarBaseURL %q, got %q", "http://localhost:8082", lr.sidecarBaseURL)
+	}
+	if !lr.sidecarEnabled() {
+		t.Fatal("expected sidecar to be enabled")
+	}
+}
+
+func TestNewLocalRuntimeWithoutSidecarConfig(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{
+		Service: &config.ServiceConfig{Port: 8080},
+	}
+	rt, err := NewLocalRuntime(discardLogger(), cfg)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	lr := rt.(*LocalRuntime)
+	if lr.sidecarBaseURL != "" {
+		t.Fatalf("expected empty sidecarBaseURL, got %q", lr.sidecarBaseURL)
+	}
+	if lr.sidecarEnabled() {
+		t.Fatal("expected sidecar to be disabled")
+	}
+}
+
+func TestNewLocalRuntimeSidecarEmptyBaseURL(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{
+		Service: &config.ServiceConfig{Port: 8080},
+		Sidecar: &config.SidecarConfig{LocalMode: true},
+	}
+	rt, err := NewLocalRuntime(discardLogger(), cfg)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	lr := rt.(*LocalRuntime)
+	if lr.sidecarEnabled() {
+		t.Fatal("expected sidecar to be disabled when base_url is empty")
+	}
+}
+
+// TestNewLocalRuntimeSidecarMalformedBaseURL documents that malformed sidecar
+// BaseURLs are rejected at config load time by SidecarConfig.ResolvePort, so
+// they never reach NewLocalRuntime in production. The cases below would pass
+// ResolvePort validation only with a well-formed URL; a bare string like
+// "not-a-url" or a schemeless "localhost:8082" is caught before any runtime
+// is constructed. See config/sidecar_config_test.go TestResolvePort and
+// config/loader_test.go "sidecar ResolvePort error propagated".
+func TestNewLocalRuntimeSidecarMalformedBaseURL(t *testing.T) {
+	t.Parallel()
+
+	malformed := []string{
+		"not-a-url",
+		"://missing-scheme",
+		"ftp://localhost:8082",
+		"http://:8082",
+	}
+	for _, baseURL := range malformed {
+		sc := &config.SidecarConfig{BaseURL: baseURL}
+		err := sc.ResolvePort()
+		if err == nil {
+			t.Errorf("expected ResolvePort to reject %q, but it passed", baseURL)
+		}
+	}
+
+	// Valid URL passes ResolvePort and NewLocalRuntime accepts it.
+	sc := &config.SidecarConfig{LocalMode: true, BaseURL: "http://localhost:8082"}
+	if err := sc.ResolvePort(); err != nil {
+		t.Fatalf("ResolvePort unexpectedly failed for valid URL: %v", err)
+	}
+	cfg := &config.Config{Sidecar: sc}
+	rt, err := NewLocalRuntime(discardLogger(), cfg)
+	if err != nil {
+		t.Fatalf("NewLocalRuntime failed for valid sidecar config: %v", err)
+	}
+	lr := rt.(*LocalRuntime)
+	if lr.sidecarBaseURL != "http://localhost:8082" {
+		t.Fatalf("expected sidecarBaseURL %q, got %q", "http://localhost:8082", lr.sidecarBaseURL)
+	}
+}
+
+func TestNewLocalRuntimeSidecarWithoutLocalMode(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{
+		Service: &config.ServiceConfig{Port: 8080},
+		Sidecar: &config.SidecarConfig{
+			BaseURL: "http://localhost:8080",
+		},
+	}
+	rt, err := NewLocalRuntime(discardLogger(), cfg)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	lr := rt.(*LocalRuntime)
+	if lr.sidecarEnabled() {
+		t.Fatal("expected sidecar to be disabled when local_mode is not set")
 	}
 }
 
@@ -898,7 +1416,7 @@ func TestDeleteEvaluationJobResources(t *testing.T) {
 
 	// Verify the benchmark directory was removed
 	if _, err := os.Stat(dirName); !os.IsNotExist(err) {
-		os.RemoveAll(dirName) // Clean up before failing
+		_ = os.RemoveAll(dirName) // Clean up before failing
 		t.Fatalf("expected directory %s to be removed", dirName)
 	}
 }
@@ -910,7 +1428,7 @@ func TestDeleteEvaluationJobResourcesNonExistent(t *testing.T) {
 			Resource: api.Resource{ID: "job-nonexistent"},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref:        api.Ref{ID: "bench-nonexistent"},
 					ProviderID: providerID,

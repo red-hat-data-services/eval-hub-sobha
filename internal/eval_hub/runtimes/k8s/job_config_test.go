@@ -3,13 +3,15 @@ package k8s
 import (
 	"testing"
 
+	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/runtimes/shared"
 	"github.com/eval-hub/eval-hub/pkg/api"
+	corev1 "k8s.io/api/core/v1"
 )
 
 func TestBuildJobConfigDefaults(t *testing.T) {
 	callbackURL := "http://localhost:8080"
-	benchmark := api.BenchmarkConfig{
+	benchmark := api.EvaluationBenchmarkConfig{
 		Ref: api.Ref{ID: "bench-1"},
 		Parameters: map[string]any{
 			"num_examples": 50,
@@ -23,11 +25,11 @@ func TestBuildJobConfigDefaults(t *testing.T) {
 			MLFlowExperimentID: "",
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				benchmark,
 			},
 		},
@@ -43,15 +45,21 @@ func TestBuildJobConfigDefaults(t *testing.T) {
 		},
 	}
 
-	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil)
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
 	if err != nil {
 		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.mlflowCABundleConfigMap != "" {
+		t.Fatalf("expected empty mlflowCABundleConfigMap without instance name, got %q", cfg.mlflowCABundleConfigMap)
 	}
 	if cfg.jobID != "job-123" {
 		t.Fatalf("expected job id to be set")
 	}
 	if cfg.adapterImage != "adapter:latest" {
 		t.Fatalf("expected adapter image to be set")
+	}
+	if cfg.adapterPullPolicy != corev1.PullIfNotPresent {
+		t.Fatalf("expected default adapterPullPolicy to be IfNotPresent, got %q", cfg.adapterPullPolicy)
 	}
 	if cfg.namespace == "" {
 		t.Fatalf("expected namespace to be set")
@@ -99,18 +107,107 @@ func TestBuildJobConfigDefaults(t *testing.T) {
 	}
 }
 
+func TestBuildJobConfigSetsMLFlowCABundleFromInstanceName(t *testing.T) {
+	t.Setenv(evalHubInstanceNameEnv, "my-evalhub")
+	t.Setenv(mlflowTrackingURIEnv, "https://mlflow.example:443")
+
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-mlflow-ca", Tenant: "team-a"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{
+				URL:  "http://model",
+				Name: "model",
+			},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{Ref: api.Ref{ID: "bench-1"}},
+			},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image: "adapter:latest",
+				},
+			},
+		},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	// Bundle ConfigMap is resolved later via cluster lookup, not from MLFLOW_CA_CERT_PATH.
+	if cfg.mlflowCABundleConfigMap != "" {
+		t.Fatalf("mlflowCABundleConfigMap = %q, want empty until ConfigMap existence is confirmed", cfg.mlflowCABundleConfigMap)
+	}
+	if cfg.serviceCAConfigMap != "my-evalhub"+serviceCAConfigMapSuffix {
+		t.Fatalf("serviceCAConfigMap = %q", cfg.serviceCAConfigMap)
+	}
+	if cfg.evalHubInstanceName != "my-evalhub" {
+		t.Fatalf("evalHubInstanceName = %q", cfg.evalHubInstanceName)
+	}
+}
+
+func TestMLFlowCABundleConfigMapName(t *testing.T) {
+	if got := mlflowCABundleConfigMapName("my-evalhub"); got != "my-evalhub"+mlflowCABundleCMSuffix {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestBuildJobConfigUsesBaseURL(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-123"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{
+				URL:  "http://model",
+				Name: "model",
+			},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{Ref: api.Ref{ID: "bench-1"}},
+			},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image: "adapter:latest",
+				},
+			},
+		},
+	}
+	serviceConfig := &config.Config{
+		Sidecar: &config.SidecarConfig{BaseURL: "http://localhost:9090"},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, serviceConfig, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig() = %v, want nil error", err)
+	}
+	if cfg.sidecarBaseURL != "http://localhost:9090" {
+		t.Fatalf("sidecarBaseURL = %q, want http://localhost:9090", cfg.sidecarBaseURL)
+	}
+}
+
 func TestBuildJobConfigModelAuthSecretRefPresent(t *testing.T) {
 	evaluation := &api.EvaluationJobResource{
 		Resource: api.EvaluationResource{
 			Resource: api.Resource{ID: "job-789"},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 				Auth: &api.ModelAuth{SecretRef: "my-secret"},
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref: api.Ref{ID: "bench-1"},
 				},
@@ -128,7 +225,7 @@ func TestBuildJobConfigModelAuthSecretRefPresent(t *testing.T) {
 		},
 	}
 
-	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil)
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
 	if err != nil {
 		t.Fatalf("buildJobConfig returned error: %v", err)
 	}
@@ -143,11 +240,11 @@ func TestBuildJobConfigModelAuthSecretRefEmptyWhenNil(t *testing.T) {
 			Resource: api.Resource{ID: "job-790"},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref: api.Ref{ID: "bench-1"},
 				},
@@ -165,7 +262,7 @@ func TestBuildJobConfigModelAuthSecretRefEmptyWhenNil(t *testing.T) {
 		},
 	}
 
-	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil)
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
 	if err != nil {
 		t.Fatalf("buildJobConfig returned error: %v", err)
 	}
@@ -180,11 +277,11 @@ func TestBuildJobConfigTestDataS3(t *testing.T) {
 			Resource: api.Resource{ID: "job-901"},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref: api.Ref{ID: "bench-1"},
 					TestDataRef: &api.TestDataRef{
@@ -209,7 +306,7 @@ func TestBuildJobConfigTestDataS3(t *testing.T) {
 		},
 	}
 
-	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil)
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
 	if err != nil {
 		t.Fatalf("buildJobConfig returned error: %v", err)
 	}
@@ -231,11 +328,11 @@ func TestBuildJobConfigAllowsNumExamplesOnly(t *testing.T) {
 			MLFlowExperimentID: "",
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref:        api.Ref{ID: "bench-1"},
 					Parameters: map[string]any{"num_examples": 10},
@@ -254,7 +351,7 @@ func TestBuildJobConfigAllowsNumExamplesOnly(t *testing.T) {
 		},
 	}
 
-	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil)
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
 	if err != nil {
 		t.Fatalf("expected no error for num_examples-only parameters, got %v", err)
 	}
@@ -279,7 +376,7 @@ func TestBuildJobConfigMissingRuntime(t *testing.T) {
 			MLFlowExperimentID: "",
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
@@ -292,7 +389,7 @@ func TestBuildJobConfigMissingRuntime(t *testing.T) {
 		},
 	}
 
-	_, err := buildJobConfig(evaluation, provider, &api.BenchmarkConfig{}, 0, nil)
+	_, err := buildJobConfig(evaluation, provider, &api.EvaluationBenchmarkConfig{}, 0, nil, nil)
 	if err == nil {
 		t.Fatalf("expected error for missing runtime")
 	}
@@ -305,7 +402,7 @@ func TestBuildJobConfigMissingAdapterImage(t *testing.T) {
 			MLFlowExperimentID: "",
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
@@ -318,7 +415,7 @@ func TestBuildJobConfigMissingAdapterImage(t *testing.T) {
 		},
 	}
 
-	_, err := buildJobConfig(evaluation, provider, nil, 0, nil)
+	_, err := buildJobConfig(evaluation, provider, nil, 0, nil, nil)
 	if err == nil {
 		t.Fatalf("expected error for missing adapter image")
 	}
@@ -331,11 +428,11 @@ func TestBuildJobConfigAllowsEmptyBenchmarkConfig(t *testing.T) {
 			MLFlowExperimentID: "",
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref: api.Ref{ID: "bench-1"},
 				},
@@ -353,7 +450,7 @@ func TestBuildJobConfigAllowsEmptyBenchmarkConfig(t *testing.T) {
 		},
 	}
 
-	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil)
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
 	if err != nil {
 		t.Fatalf("expected no error for empty parameters, got %v", err)
 	}
@@ -372,11 +469,11 @@ func TestBuildJobConfigWithOCIExports(t *testing.T) {
 			Resource: api.Resource{ID: "job-oci"},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref:        api.Ref{ID: "bench-1"},
 					Parameters: map[string]any{},
@@ -407,7 +504,7 @@ func TestBuildJobConfigWithOCIExports(t *testing.T) {
 		},
 	}
 
-	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil)
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
 	if err != nil {
 		t.Fatalf("buildJobConfig returned error: %v", err)
 	}
@@ -501,11 +598,11 @@ func TestBuildJobConfigUsesTenantNamespace(t *testing.T) {
 			Resource: api.Resource{ID: "job-tenant", Tenant: "team-a"},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{Ref: api.Ref{ID: "bench-1"}},
 			},
 		},
@@ -521,7 +618,7 @@ func TestBuildJobConfigUsesTenantNamespace(t *testing.T) {
 		},
 	}
 
-	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil)
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
 	if err != nil {
 		t.Fatalf("buildJobConfig returned error: %v", err)
 	}
@@ -536,11 +633,11 @@ func TestBuildJobConfigEmptyTenantFallsBack(t *testing.T) {
 			Resource: api.Resource{ID: "job-no-tenant"},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{Ref: api.Ref{ID: "bench-1"}},
 			},
 		},
@@ -556,7 +653,7 @@ func TestBuildJobConfigEmptyTenantFallsBack(t *testing.T) {
 		},
 	}
 
-	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil)
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
 	if err != nil {
 		t.Fatalf("buildJobConfig returned error: %v", err)
 	}
@@ -565,6 +662,810 @@ func TestBuildJobConfigEmptyTenantFallsBack(t *testing.T) {
 	}
 }
 
+func TestBuildJobConfigKueueQueueNameFromHardwareProfile(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-kueue"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{
+				URL:  "http://model",
+				Name: "model",
+			},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{Ref: api.Ref{ID: "bench-1"}},
+			},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image: "adapter:latest",
+				},
+			},
+		},
+	}
+	profile := &hardwareProfileResources{
+		schedulingType: hardwareProfileSchedulingQueue,
+		queueName:      "my-queue",
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, profile)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.queueKind != "kueue" || cfg.queueName != "my-queue" {
+		t.Fatalf("expected queueKind kueue and queueName my-queue, got kind %q name %q", cfg.queueKind, cfg.queueName)
+	}
+}
+
+func TestBuildJobConfigKueueQueueNameFromHardwareConfig(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-hw-queue"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{
+				URL:  "http://model",
+				Name: "model",
+			},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{
+					Ref: api.Ref{ID: "bench-1"},
+					HardwareConfig: &api.BenchmarkHardwareConfig{
+						Queue: &api.QueueConfig{
+							Kind: "kueue",
+							Name: "eval-queue",
+						},
+					},
+				},
+			},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image: "adapter:latest",
+					GPU: &api.GPUConfig{
+						Resource: "nvidia.com/gpu",
+						Count:    1,
+						NodeSelector: map[string]string{
+							"nvidia.com/gpu.product": "A100",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.queueKind != "kueue" || cfg.queueName != "eval-queue" {
+		t.Fatalf("expected queueKind kueue and queueName eval-queue, got kind %q name %q", cfg.queueKind, cfg.queueName)
+	}
+	if cfg.nodeSelector != nil {
+		t.Fatalf("expected nil nodeSelector when hardware_config.queue is set, got %v", cfg.nodeSelector)
+	}
+}
+
+func TestBuildJobConfigKueueQueueNameFromEvaluationQueue(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-eval-queue"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{
+				URL:  "http://model",
+				Name: "model",
+			},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{Ref: api.Ref{ID: "bench-1"}},
+			},
+			Queue: &api.QueueConfig{
+				Kind: "kueue",
+				Name: "eval-queue",
+			},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image: "adapter:latest",
+					GPU: &api.GPUConfig{
+						Resource: "nvidia.com/gpu",
+						Count:    1,
+						NodeSelector: map[string]string{
+							"nvidia.com/gpu.product": "A100",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.queueKind != "kueue" || cfg.queueName != "eval-queue" {
+		t.Fatalf("expected queueKind kueue and queueName eval-queue, got kind %q name %q", cfg.queueKind, cfg.queueName)
+	}
+	if cfg.nodeSelector != nil {
+		t.Fatalf("expected nil nodeSelector when evaluation.queue is set, got %v", cfg.nodeSelector)
+	}
+}
+
+func TestBuildJobConfigUsesEvaluationHardwareConfigFallback(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-eval-hw"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{URL: "http://model", Name: "model"},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{Ref: api.Ref{ID: "bench-1"}},
+			},
+			HardwareConfig: &api.BenchmarkHardwareConfig{
+				Queue:  &api.QueueConfig{Kind: "kueue", Name: "fallback-queue"},
+				CPU:    &api.HardwareResourceQuantity{Request: "1", Limit: "2"},
+				Memory: &api.HardwareResourceQuantity{Request: "1Gi", Limit: "2Gi"},
+			},
+			// Deprecated queue must not win when evaluation.hardware_config is set.
+			Queue: &api.QueueConfig{Kind: "kueue", Name: "legacy-queue"},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image:         "adapter:latest",
+					CPURequest:    "100m",
+					MemoryRequest: "128Mi",
+					CPULimit:      "200m",
+					MemoryLimit:   "256Mi",
+				},
+			},
+		},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.queueKind != "kueue" || cfg.queueName != "fallback-queue" {
+		t.Fatalf("expected evaluation.hardware_config.queue, got kind %q name %q", cfg.queueKind, cfg.queueName)
+	}
+	if cfg.cpuRequest != "1" || cfg.cpuLimit != "2" {
+		t.Fatalf("cpu = %s/%s, want 1/2", cfg.cpuRequest, cfg.cpuLimit)
+	}
+	if cfg.memoryRequest != "1Gi" || cfg.memoryLimit != "2Gi" {
+		t.Fatalf("memory = %s/%s, want 1Gi/2Gi", cfg.memoryRequest, cfg.memoryLimit)
+	}
+}
+
+func TestBuildJobConfigBenchmarkHardwareConfigTakesPrecedenceOverEvaluationFallback(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-bench-hw-wins"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{URL: "http://model", Name: "model"},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{
+					Ref: api.Ref{ID: "bench-1"},
+					HardwareConfig: &api.BenchmarkHardwareConfig{
+						Queue: &api.QueueConfig{Kind: "kueue", Name: "bench-queue"},
+						CPU:   &api.HardwareResourceQuantity{Request: "3", Limit: "4"},
+					},
+				},
+			},
+			HardwareConfig: &api.BenchmarkHardwareConfig{
+				Queue: &api.QueueConfig{Kind: "kueue", Name: "fallback-queue"},
+				CPU:   &api.HardwareResourceQuantity{Request: "1", Limit: "2"},
+			},
+			Queue: &api.QueueConfig{Kind: "kueue", Name: "legacy-queue"},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{Image: "adapter:latest"},
+			},
+		},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.queueName != "bench-queue" {
+		t.Fatalf("queueName = %q, want bench-queue", cfg.queueName)
+	}
+	if cfg.cpuRequest != "3" || cfg.cpuLimit != "4" {
+		t.Fatalf("cpu = %s/%s, want 3/4 from benchmark.hardware_config", cfg.cpuRequest, cfg.cpuLimit)
+	}
+}
+
+func TestBuildJobConfigHardwareProfileQueueTakesPrecedenceOverEvaluationQueue(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-profile-over-eval-queue"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{URL: "http://model", Name: "model"},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{Ref: api.Ref{ID: "bench-1"}},
+			},
+			Queue: &api.QueueConfig{Kind: "kueue", Name: "eval-queue"},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{Image: "adapter:latest"},
+			},
+		},
+	}
+	profile := &hardwareProfileResources{
+		schedulingType: hardwareProfileSchedulingQueue,
+		queueName:      "profile-queue",
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, profile)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.queueKind != "kueue" || cfg.queueName != "profile-queue" {
+		t.Fatalf("expected hardware profile queue to win, got kind %q name %q", cfg.queueKind, cfg.queueName)
+	}
+}
+
+func TestBuildJobConfigBenchmarkHardwareConfigTakesPrecedenceOverEvaluationQueue(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-hw-over-eval-queue"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{URL: "http://model", Name: "model"},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{
+					Ref: api.Ref{ID: "bench-1"},
+					HardwareConfig: &api.BenchmarkHardwareConfig{
+						Queue: &api.QueueConfig{Kind: "kueue", Name: "bench-queue"},
+					},
+				},
+			},
+			Queue: &api.QueueConfig{Kind: "kueue", Name: "eval-queue"},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{Image: "adapter:latest"},
+			},
+		},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.queueName != "bench-queue" {
+		t.Fatalf("queueName = %q, want bench-queue", cfg.queueName)
+	}
+}
+
+func TestApplyQueueIfUnsetDefaultsEmptyKindToKueue(t *testing.T) {
+	cfg := &jobConfig{
+		nodeSelector: map[string]string{"nvidia.com/gpu.product": "A100"},
+		tolerations:  []corev1.Toleration{{Key: "nvidia.com/gpu", Operator: corev1.TolerationOpExists}},
+	}
+	applyQueueIfUnset(cfg, &api.QueueConfig{Name: "  eval-queue  ", Kind: "  "})
+	if cfg.queueKind != "kueue" || cfg.queueName != "eval-queue" {
+		t.Fatalf("expected queueKind kueue and queueName eval-queue, got kind %q name %q", cfg.queueKind, cfg.queueName)
+	}
+	if cfg.nodeSelector != nil || cfg.tolerations != nil {
+		t.Fatalf("expected cleared placement constraints, got selector=%v tolerations=%v", cfg.nodeSelector, cfg.tolerations)
+	}
+
+	cfg = &jobConfig{}
+	applyQueueIfUnset(cfg, &api.QueueConfig{Name: "other-queue", Kind: "custom"})
+	if cfg.queueKind != "custom" || cfg.queueName != "other-queue" {
+		t.Fatalf("expected preserved custom kind, got kind %q name %q", cfg.queueKind, cfg.queueName)
+	}
+}
+
+func TestBuildJobConfigHardwareProfileQueueTakesPrecedenceOverHardwareConfigQueue(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-queue-precedence"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{
+				URL:  "http://model",
+				Name: "model",
+			},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{
+					Ref: api.Ref{ID: "bench-1"},
+					HardwareConfig: &api.BenchmarkHardwareConfig{
+						Queue: &api.QueueConfig{
+							Kind: "kueue",
+							Name: "eval-queue",
+						},
+					},
+				},
+			},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image: "adapter:latest",
+				},
+			},
+		},
+	}
+	profile := &hardwareProfileResources{
+		schedulingType: hardwareProfileSchedulingQueue,
+		queueName:      "profile-queue",
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, profile)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.queueKind != "kueue" || cfg.queueName != "profile-queue" {
+		t.Fatalf("expected hardware profile queue to win, got kind %q name %q", cfg.queueKind, cfg.queueName)
+	}
+}
+
+func TestBuildJobConfigKueueQueueNameWhenNoQueue(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-no-queue"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{
+				URL:  "http://model",
+				Name: "model",
+			},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{Ref: api.Ref{ID: "bench-1"}},
+			},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image: "adapter:latest",
+				},
+			},
+		},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.queueKind != "" || cfg.queueName != "" {
+		t.Fatalf("expected empty queue kind and name when no queue specified, got kind %q name %q", cfg.queueKind, cfg.queueName)
+	}
+}
+
+func TestBuildJobConfigBenchmarkIndexPropagated(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-idx"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{URL: "http://model", Name: "m"},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{Ref: api.Ref{ID: "b0"}},
+				{Ref: api.Ref{ID: "b1"}},
+			},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "p"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{K8s: &api.K8sRuntime{Image: "img:latest"}},
+		},
+	}
+
+	for _, idx := range []int{0, 1, 5} {
+		cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], idx, nil, nil)
+		if err != nil {
+			t.Fatalf("buildJobConfig(%d) error: %v", idx, err)
+		}
+		if cfg.benchmarkIndex != idx {
+			t.Fatalf("expected benchmarkIndex %d, got %d", idx, cfg.benchmarkIndex)
+		}
+	}
+}
+
+func TestRewriteModelURLForSidecar(t *testing.T) {
+	tests := []struct {
+		name           string
+		sidecarBaseURL string
+		modelURL       string
+		want           string
+		wantErr        bool
+	}{
+		{
+			name:           "preserves deep KServe path prefix",
+			sidecarBaseURL: "http://localhost:8080",
+			modelURL:       "http://llm-inference.apps.example.com/llm/llama-3-1-8b-instruct/v1",
+			want:           "http://localhost:8080/llm/llama-3-1-8b-instruct/v1",
+		},
+		{
+			name:           "model URL with no path — no path added",
+			sidecarBaseURL: "http://localhost:8080",
+			modelURL:       "http://llm-inference.apps.example.com",
+			want:           "http://localhost:8080",
+		},
+		{
+			name:           "model URL with /v1 only",
+			sidecarBaseURL: "http://localhost:8080",
+			modelURL:       "http://llm-inference.apps.example.com/v1",
+			want:           "http://localhost:8080/v1",
+		},
+		{
+			name:           "custom sidecar port preserved",
+			sidecarBaseURL: "http://localhost:9090",
+			modelURL:       "http://llm-inference.apps.example.com/llm/my-model/v1",
+			want:           "http://localhost:9090/llm/my-model/v1",
+		},
+		{
+			name:           "trailing slash on model URL stripped",
+			sidecarBaseURL: "http://localhost:8080",
+			modelURL:       "http://llm-inference.apps.example.com/llm/my-model/v1/",
+			want:           "http://localhost:8080/llm/my-model/v1",
+		},
+		{
+			name:           "empty sidecar URL is invalid — missing host",
+			sidecarBaseURL: "",
+			modelURL:       "http://llm-inference.apps.example.com/v1",
+			wantErr:        true,
+		},
+		{
+			name:           "sidecar URL without host is invalid",
+			sidecarBaseURL: "/relative/path",
+			modelURL:       "http://llm-inference.apps.example.com/v1",
+			wantErr:        true,
+		},
+		{
+			name:           "malformed sidecar URL fails url.Parse",
+			sidecarBaseURL: "http://host%GG/path",
+			modelURL:       "http://llm-inference.apps.example.com/v1",
+			wantErr:        true,
+		},
+		{
+			name:           "malformed model URL fails url.Parse",
+			sidecarBaseURL: "http://localhost:8080",
+			modelURL:       "http://host%GG/v1",
+			wantErr:        true,
+		},
+		{
+			name:           "query and fragment from model URL are preserved",
+			sidecarBaseURL: "http://localhost:8080",
+			modelURL:       "http://llm-inference.apps.example.com/llm/my-model/v1?timeout=30#section",
+			want:           "http://localhost:8080/llm/my-model/v1?timeout=30#section",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rewriteModelURLForSidecar(tc.sidecarBaseURL, tc.modelURL)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("rewriteModelURLForSidecar(%q, %q) = %q, want %q", tc.sidecarBaseURL, tc.modelURL, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildJobConfigModelURLPreservesRealURLAndTargetURL(t *testing.T) {
+	// buildJobConfig does NOT rewrite model.url — that happens in k8s_runtime.go
+	// via rewriteModelURLForSidecar. Verify modelTargetURL holds the real upstream URL
+	// and sidecarBaseURL is plain localhost for the runtime to use.
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{Resource: api.Resource{ID: "job-rewrite"}},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{
+				URL:  "http://llm-inference.apps.example.com/llm/llama-3-1-8b-instruct/v1",
+				Name: "llama-3-1-8b-instruct",
+			},
+			Benchmarks: []api.EvaluationBenchmarkConfig{{Ref: api.Ref{ID: "bench-1"}}},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{K8s: &api.K8sRuntime{Image: "adapter:latest"}},
+		},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig: %v", err)
+	}
+
+	// modelTargetURL must hold the real upstream URL for the sidecar proxy config.
+	wantTargetURL := "http://llm-inference.apps.example.com/llm/llama-3-1-8b-instruct/v1"
+	if cfg.modelTargetURL != wantTargetURL {
+		t.Errorf("modelTargetURL = %q, want %q (real upstream)", cfg.modelTargetURL, wantTargetURL)
+	}
+
+	// sidecarBaseURL is plain localhost — the runtime rewrites model.url using this + model path.
+	if cfg.sidecarBaseURL != "http://localhost:8080" {
+		t.Errorf("sidecarBaseURL = %q, want http://localhost:8080", cfg.sidecarBaseURL)
+	}
+}
+
 func intPtr(value int) *int {
 	return &value
+}
+
+func TestResolveGPUConfig(t *testing.T) {
+	tests := []struct {
+		name      string
+		gpu       *api.GPUConfig
+		wantRes   string
+		wantCount int
+	}{
+		{
+			name:      "nil gpu config yields no GPU",
+			gpu:       nil,
+			wantRes:   "",
+			wantCount: 0,
+		},
+		{
+			name:      "zero count yields no GPU",
+			gpu:       &api.GPUConfig{Resource: "nvidia.com/gpu", Count: 0},
+			wantRes:   "",
+			wantCount: 0,
+		},
+		{
+			name:      "nvidia gpu with explicit resource",
+			gpu:       &api.GPUConfig{Resource: "nvidia.com/gpu", Count: 2},
+			wantRes:   "nvidia.com/gpu",
+			wantCount: 2,
+		},
+		{
+			name:      "amd gpu with explicit resource",
+			gpu:       &api.GPUConfig{Resource: "amd.com/gpu", Count: 1},
+			wantRes:   "amd.com/gpu",
+			wantCount: 1,
+		},
+		{
+			name:      "empty resource leaves resource empty",
+			gpu:       &api.GPUConfig{Resource: "", Count: 1},
+			wantRes:   "",
+			wantCount: 1,
+		},
+		{
+			name:      "whitespace-only resource leaves resource empty",
+			gpu:       &api.GPUConfig{Resource: "  ", Count: 1},
+			wantRes:   "",
+			wantCount: 1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res, count := resolveGPUConfig(tc.gpu)
+			if res != tc.wantRes {
+				t.Errorf("resource = %q, want %q", res, tc.wantRes)
+			}
+			if count != tc.wantCount {
+				t.Errorf("count = %d, want %d", count, tc.wantCount)
+			}
+		})
+	}
+}
+
+func TestBuildJobConfigGPU(t *testing.T) {
+	benchmark := api.EvaluationBenchmarkConfig{Ref: api.Ref{ID: "bench-1"}}
+	newEvaluation := func() *api.EvaluationJobResource {
+		return &api.EvaluationJobResource{
+			Resource: api.EvaluationResource{Resource: api.Resource{ID: "job-gpu"}},
+			EvaluationJobConfig: api.EvaluationJobConfig{
+				Model:      &api.ModelRef{URL: "http://model", Name: "model"},
+				Benchmarks: []api.EvaluationBenchmarkConfig{benchmark},
+			},
+		}
+	}
+	gpuProvider := &api.ProviderResource{
+		Resource: api.Resource{ID: "gpu-provider"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image: "adapter:latest",
+					GPU: &api.GPUConfig{
+						Resource:     "nvidia.com/gpu",
+						Count:        2,
+						NodeSelector: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-SXM5-80GB"},
+					},
+				},
+			},
+		},
+	}
+	cpuProvider := &api.ProviderResource{
+		Resource: api.Resource{ID: "cpu-provider"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{Image: "adapter:latest"},
+			},
+		},
+	}
+
+	t.Run("gpu config and node_selector propagated when no queue", func(t *testing.T) {
+		cfg, err := buildJobConfig(newEvaluation(), gpuProvider, &benchmark, 0, nil, nil)
+		if err != nil {
+			t.Fatalf("buildJobConfig: %v", err)
+		}
+		if cfg.gpuResource != "nvidia.com/gpu" {
+			t.Errorf("gpuResource = %q, want nvidia.com/gpu", cfg.gpuResource)
+		}
+		if cfg.gpuCount != 2 {
+			t.Errorf("gpuCount = %d, want 2", cfg.gpuCount)
+		}
+		if cfg.nodeSelector["nvidia.com/gpu.product"] != "NVIDIA-H100-SXM5-80GB" {
+			t.Errorf("nodeSelector = %v, want H100 label", cfg.nodeSelector)
+		}
+	})
+
+	t.Run("node_selector suppressed when hardware profile queue is set but GPU resources remain", func(t *testing.T) {
+		profile := &hardwareProfileResources{
+			schedulingType: hardwareProfileSchedulingQueue,
+			queueName:      "gpu-queue",
+		}
+		cfg, err := buildJobConfig(newEvaluation(), gpuProvider, &benchmark, 0, nil, profile)
+		if err != nil {
+			t.Fatalf("buildJobConfig: %v", err)
+		}
+		// GPU resource requests must be preserved so Kueue can account for GPU quota.
+		if cfg.gpuResource != "nvidia.com/gpu" {
+			t.Errorf("gpuResource = %q, want nvidia.com/gpu (GPU must be set even with queue)", cfg.gpuResource)
+		}
+		if cfg.gpuCount != 2 {
+			t.Errorf("gpuCount = %d, want 2 (GPU must be set even with queue)", cfg.gpuCount)
+		}
+		// nodeSelector must be suppressed — Kueue ResourceFlavors govern node selection.
+		if len(cfg.nodeSelector) != 0 {
+			t.Errorf("expected no nodeSelector when queue set, got %v", cfg.nodeSelector)
+		}
+		if cfg.queueName != "gpu-queue" {
+			t.Errorf("queueName = %q, want gpu-queue", cfg.queueName)
+		}
+	})
+
+	t.Run("nil gpu config leaves jobConfig without GPU", func(t *testing.T) {
+		cfg, err := buildJobConfig(newEvaluation(), cpuProvider, &benchmark, 0, nil, nil)
+		if err != nil {
+			t.Fatalf("buildJobConfig: %v", err)
+		}
+		if cfg.gpuResource != "" || cfg.gpuCount != 0 {
+			t.Errorf("expected no GPU for CPU-only provider, got resource=%q count=%d", cfg.gpuResource, cfg.gpuCount)
+		}
+		if len(cfg.nodeSelector) != 0 {
+			t.Errorf("expected no nodeSelector for CPU-only provider, got %v", cfg.nodeSelector)
+		}
+	})
+}
+
+func TestResolveNodeSelector(t *testing.T) {
+	tests := []struct {
+		name string
+		gpu  *api.GPUConfig
+		want map[string]string
+	}{
+		{
+			name: "nil gpu returns nil",
+			gpu:  nil,
+			want: nil,
+		},
+		{
+			name: "empty node_selector returns nil",
+			gpu:  &api.GPUConfig{Count: 1},
+			want: nil,
+		},
+		{
+			name: "node_selector copied",
+			gpu:  &api.GPUConfig{Count: 1, NodeSelector: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-SXM5-80GB"}},
+			want: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-SXM5-80GB"},
+		},
+		{
+			name: "multiple labels copied",
+			gpu:  &api.GPUConfig{Count: 1, NodeSelector: map[string]string{"k1": "v1", "k2": "v2"}},
+			want: map[string]string{"k1": "v1", "k2": "v2"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveNodeSelector(tc.gpu)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for k, v := range tc.want {
+				if got[k] != v {
+					t.Errorf("key %q: got %q, want %q", k, got[k], v)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildJobConfigImagePullPolicyAlways(t *testing.T) {
+	evaluation := &api.EvaluationJobResource{
+		Resource: api.EvaluationResource{
+			Resource: api.Resource{ID: "job-123"},
+		},
+		EvaluationJobConfig: api.EvaluationJobConfig{
+			Model: &api.ModelRef{URL: "http://model", Name: "model"},
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{Ref: api.Ref{ID: "bench-1"}},
+			},
+		},
+	}
+	provider := &api.ProviderResource{
+		Resource: api.Resource{ID: "provider-1"},
+		ProviderConfig: api.ProviderConfig{
+			Runtime: &api.Runtime{
+				K8s: &api.K8sRuntime{
+					Image:           "adapter:dev",
+					Entrypoint:      []string{"python", "main.py"},
+					ImagePullPolicy: "always",
+				},
+			},
+		},
+	}
+
+	cfg, err := buildJobConfig(evaluation, provider, &evaluation.Benchmarks[0], 0, nil, nil)
+	if err != nil {
+		t.Fatalf("buildJobConfig returned error: %v", err)
+	}
+	if cfg.adapterPullPolicy != corev1.PullAlways {
+		t.Fatalf("adapterPullPolicy = %q, want Always", cfg.adapterPullPolicy)
+	}
+}
+
+func TestResolveImagePullPolicy(t *testing.T) {
+	tests := []struct {
+		input string
+		want  corev1.PullPolicy
+	}{
+		{"", corev1.PullIfNotPresent},
+		{"if_not_present", corev1.PullIfNotPresent},
+		{"always", corev1.PullAlways},
+	}
+	for _, tc := range tests {
+		got := resolveImagePullPolicy(tc.input)
+		if got != tc.want {
+			t.Errorf("resolveImagePullPolicy(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
 }

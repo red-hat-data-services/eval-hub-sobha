@@ -20,8 +20,8 @@ import (
 	"github.com/eval-hub/eval-hub/internal/eval_hub/runtimes/shared"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/server"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/storage"
-	"github.com/eval-hub/eval-hub/internal/eval_hub/validation"
 	"github.com/eval-hub/eval-hub/internal/logging"
+	"github.com/eval-hub/eval-hub/internal/testhelpers"
 	"github.com/eval-hub/eval-hub/pkg/api"
 )
 
@@ -46,14 +46,14 @@ func (r *stubRuntime) Name() string {
 
 func (r *stubRuntime) RunEvaluationJob(
 	evaluation *api.EvaluationJobResource,
-	benchmarks []api.BenchmarkConfig,
+	benchmarks []api.EvaluationBenchmarkConfig,
 	_ abstractions.RuntimeStorage,
 ) error {
 	if len(benchmarks) == 0 {
 		return fmt.Errorf("no benchmarks configured for job %s", evaluation.Resource.ID)
 	}
 
-	bench := evaluation.Benchmarks[0]
+	bench := benchmarks[0]
 	provider, ok := r.providers[bench.ProviderID]
 	if !ok {
 		return fmt.Errorf("provider %q not found", bench.ProviderID)
@@ -88,10 +88,28 @@ func (r *stubRuntime) DeleteEvaluationJobResources(_ *api.EvaluationJobResource)
 	return nil
 }
 
+func (r *stubRuntime) StreamEvaluationLogs(
+	_ *api.EvaluationJobResource,
+	_ []api.EvaluationBenchmarkConfig,
+	_ *int,
+	_ api.EvaluationLogOptions,
+	_ io.Writer,
+) error {
+	return nil
+}
+func (r *stubRuntime) NotifyJobPhaseTransition(_ context.Context, _ *api.EvaluationJobResource, _ int, _ api.State) {
+}
+func (r *stubRuntime) NotifyThresholdViolation(_ context.Context, _ *api.EvaluationJobResource, _ int, _ string, _, _ float32) {
+}
+
+func (r *stubRuntime) ValidateHardwareProfiles(_ []api.EvaluationBenchmarkConfig) error {
+	return nil
+}
+
 func TestNewServer(t *testing.T) {
 	t.Run("creates server with default port", func(t *testing.T) {
-		os.Unsetenv("PORT")
-		srv, err := createServer(8080)
+		_ = os.Unsetenv("PORT")
+		srv, err := createServer(t, 8080)
 		if err != nil {
 			t.Fatalf("NewServer() returned error: %v", err)
 		}
@@ -109,7 +127,7 @@ func TestNewServer(t *testing.T) {
 		//os.Setenv("PORT", "9000")
 		//defer os.Unsetenv("PORT")
 
-		srv, err := createServer(9000)
+		srv, err := createServer(t, 9000)
 		if err != nil {
 			t.Fatalf("NewServer() returned error: %v", err)
 		}
@@ -121,7 +139,7 @@ func TestNewServer(t *testing.T) {
 }
 
 func TestServerSetupRoutes(t *testing.T) {
-	srv, err := createServer(8080)
+	srv, err := createServer(t, 8080)
 	if err != nil {
 		t.Fatalf("NewServer() returned error: %v", err)
 	}
@@ -152,6 +170,8 @@ func TestServerSetupRoutes(t *testing.T) {
 		{http.MethodPost, "/api/v1/evaluations/jobs", http.StatusAccepted, `{"name": "test-evaluation-job", "model": {"url": "http://test.com", "name": "test"}, "benchmarks": [{"id": "arc_easy", "provider_id": "lm_evaluation_harness"}]}`},
 		{http.MethodGet, "/api/v1/evaluations/jobs", http.StatusOK, ""},
 		{http.MethodGet, "/api/v1/evaluations/jobs/test-id", http.StatusNotFound, ""},
+		{http.MethodPost, "/api/v1/evaluations/jobs/test-id/logs", http.StatusMethodNotAllowed, ""},
+		{http.MethodPost, "/api/v1/evaluations/jobs/test-id/benchmarks/0/logs", http.StatusMethodNotAllowed, ""},
 		// Collections
 		{http.MethodPost, "/api/v1/evaluations/collections", http.StatusCreated, `{"name": "test-benchmarks-collection", "description": "Collection of benchmarks for FVT", "category": "test", "benchmarks": [{"id": "arc_easy", "provider_id": "lm_evaluation_harness"}]}`},
 		{http.MethodGet, "/api/v1/evaluations/collections", http.StatusOK, ""},
@@ -182,7 +202,7 @@ func TestServerSetupRoutes(t *testing.T) {
 				t.Fatalf("Expected status %d for %s %s, got %d with message %s", tc.status, tc.method, tc.path, w.Code, w.Body.String())
 			}
 
-			if (tc.method == http.MethodPost) && (w.Body.String() != "") && (strings.HasPrefix(tc.path, "/api/v1/evaluations/jobs")) {
+			if tc.method == http.MethodPost && w.Body.String() != "" && tc.path == "/api/v1/evaluations/jobs" {
 				var body map[string]interface{}
 				if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 					t.Fatalf("Failed to unmarshal body: %v", err)
@@ -198,6 +218,23 @@ func TestServerSetupRoutes(t *testing.T) {
 	}
 
 	for _, id := range evaluationIds {
+		for _, logsPath := range []string{
+			fmt.Sprintf("/api/v1/evaluations/jobs/%s/logs", id),
+			fmt.Sprintf("/api/v1/evaluations/jobs/%s/benchmarks/0/logs", id),
+		} {
+			t.Run("GET "+logsPath, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, logsPath, nil)
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("expected status 200, got %d: %s", w.Code, w.Body.String())
+				}
+				if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+					t.Fatalf("expected text/plain content type, got %q", ct)
+				}
+			})
+		}
+
 		path := fmt.Sprintf("/api/v1/evaluations/jobs/%s", id)
 		req := httptest.NewRequest(http.MethodDelete, path, nil)
 		w := httptest.NewRecorder()
@@ -210,9 +247,58 @@ func TestServerSetupRoutes(t *testing.T) {
 	}
 }
 
+func TestHealthEndpoint(t *testing.T) {
+	srv, err := createServer(t, 8080)
+	if err != nil {
+		t.Fatalf("createServer: %v", err)
+	}
+	handler, err := srv.SetupRoutes()
+	if err != nil {
+		t.Fatalf("SetupRoutes: %v", err)
+	}
+
+	t.Run("GET returns healthy status without build metadata", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("got status %d body %s", w.Code, w.Body.String())
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+			t.Errorf("Content-Type: got %q want application/json", ct)
+		}
+
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if body["status"] != "healthy" {
+			t.Errorf("status: got %v want healthy", body["status"])
+		}
+		if _, ok := body["timestamp"]; !ok {
+			t.Error("response missing timestamp")
+		}
+		for _, field := range []string{"build", "build_date", "git_hash", "version"} {
+			if _, ok := body[field]; ok {
+				t.Errorf("/api/v1/health must not expose %q", field)
+			}
+		}
+	})
+
+	t.Run("POST returns 405", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/health", strings.NewReader(""))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("got status %d want 405", w.Code)
+		}
+	})
+}
+
 func TestServerShutdown(t *testing.T) {
 	t.Run("shutdown works with running server", func(t *testing.T) {
-		srv, err := createServer(0) // Use random port for testing
+		srv, err := createServer(t, 0) // Use random port for testing
 		if err != nil {
 			t.Fatalf("NewServer() returned error: %v", err)
 		}
@@ -247,13 +333,19 @@ func TestServerShutdown(t *testing.T) {
 	})
 }
 
-func createServer(port int) (*server.Server, error) {
+func createServer(t *testing.T, port int) (*server.Server, error) {
+	t.Helper()
+	return createServerWithLocalMode(t, port, true)
+}
+
+func createServerWithLocalMode(t *testing.T, port int, localMode bool) (*server.Server, error) {
+	t.Helper()
 	logger, _, err := logging.NewLogger()
 	if err != nil {
 		return nil, err
 	}
-	validate := validation.NewValidator()
-	serviceConfig, err := config.LoadConfig(logger, "0.3.0", "local", time.Now().Format(time.RFC3339))
+	validate := testhelpers.NewValidator(t)
+	serviceConfig, err := config.LoadConfig(logger, testhelpers.Version(t), "local", time.Now().Format(time.RFC3339), "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to load service config: %w", err)
 	}
@@ -265,7 +357,7 @@ func createServer(port int) (*server.Server, error) {
 	} else {
 		serviceConfig.Prometheus.Enabled = true
 	}
-	serviceConfig.Service.LocalMode = true // set local mode for testing
+	serviceConfig.Service.LocalMode = localMode
 	// set up the provider configs
 	providerConfigs, err := config.LoadProviderConfigs(logger, validate)
 	if err != nil {
@@ -277,7 +369,7 @@ func createServer(port int) (*server.Server, error) {
 		// we do this as no point trying to continue
 		return nil, fmt.Errorf("failed to load collection configs: %w", err)
 	}
-	store, err := storage.NewStorage(serviceConfig.Database, collectionConfigs, providerConfigs, serviceConfig.IsOTELStorageScansEnabled(), logger)
+	store, err := storage.NewStorage(serviceConfig.Database, collectionConfigs, providerConfigs, serviceConfig.IsOTELStorageScansEnabled(), serviceConfig.IsOTELMetricsEnabled(), logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create storage: %w", err)
 	}
@@ -287,7 +379,7 @@ func createServer(port int) (*server.Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create MLFlow client: %w", err)
 	}
-	return server.NewServer(logger, serviceConfig, nil, store, validate, runtime, mlflowClient)
+	return server.NewServer(logger, serviceConfig, store, validate, runtime, mlflowClient)
 }
 
 func getKeyAsString(obj map[string]interface{}, key string) string {

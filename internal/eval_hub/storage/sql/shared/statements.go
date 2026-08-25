@@ -18,6 +18,7 @@ type SQLStatementsFactory interface {
 	// evaluations operations
 	CreateEvaluationAddEntityStatement(evaluation *api.EvaluationJobResource, entity string) (string, []any)
 	CreateEvaluationGetEntityStatement(query *EntityQuery) (string, []any, []any)
+	CreateEvaluationGetEntityForUpdateStatement(query *EntityQuery) (string, []any, []any)
 
 	// collections operations
 	CreateCollectionAddEntityStatement(collection *api.CollectionResource, entity string) (string, []any)
@@ -32,5 +33,7 @@ type SQLStatementsFactory interface {
 	CreateListEntitiesStatement(tenant api.Tenant, tableName string, limit, offset int, filter map[string]any) (string, []any)
 	ScanRowForEntity(tenant api.Tenant, ableName string, rows *sql.Rows, query *EntityQuery) error
 	CreateDeleteEntityStatement(tenant api.Tenant, tableName string, id string) (string, []any)
+	// CreateDeleteSystemEntitiesStatement deletes all owner=system rows in tableName.
+	CreateDeleteSystemEntitiesStatement(tableName string) (string, []any)
 	CreateUpdateEntityStatement(tenant api.Tenant, tableName, id string, entityJSON string, status *api.OverallState) (string, []any)
 }

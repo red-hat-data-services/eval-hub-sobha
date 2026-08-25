@@ -15,7 +15,7 @@ func TestMergeBenchmarkParameters(t *testing.T) {
 
 	t.Run("no job overrides copies collection parameters", func(t *testing.T) {
 		t.Parallel()
-		benchmark := api.BenchmarkConfig{
+		benchmark := api.CollectionBenchmarkConfig{
 			Ref:        api.Ref{ID: "bench-1"},
 			ProviderID: "prov-a",
 			Weight:     0.5,
@@ -32,12 +32,12 @@ func TestMergeBenchmarkParameters(t *testing.T) {
 
 	t.Run("job matching provider adds parameters not in collection", func(t *testing.T) {
 		t.Parallel()
-		benchmark := api.BenchmarkConfig{
+		benchmark := api.CollectionBenchmarkConfig{
 			Ref:        api.Ref{ID: "bench-1"},
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"from_collection": "x"},
 		}
-		job := []api.BenchmarkConfig{{
+		job := []api.EvaluationBenchmarkConfig{{
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"from_job": "y"},
 		}}
@@ -50,11 +50,11 @@ func TestMergeBenchmarkParameters(t *testing.T) {
 
 	t.Run("non-empty collection value overrides job for same key", func(t *testing.T) {
 		t.Parallel()
-		benchmark := api.BenchmarkConfig{
+		benchmark := api.CollectionBenchmarkConfig{
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"k": "from_collection"},
 		}
-		job := []api.BenchmarkConfig{{
+		job := []api.EvaluationBenchmarkConfig{{
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"k": "from_job"},
 		}}
@@ -66,11 +66,11 @@ func TestMergeBenchmarkParameters(t *testing.T) {
 
 	t.Run("empty string in collection removes key including job-only keys", func(t *testing.T) {
 		t.Parallel()
-		benchmark := api.BenchmarkConfig{
+		benchmark := api.CollectionBenchmarkConfig{
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"k": ""},
 		}
-		job := []api.BenchmarkConfig{{
+		job := []api.EvaluationBenchmarkConfig{{
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"k": "job_val", "other": "keep"},
 		}}
@@ -83,11 +83,11 @@ func TestMergeBenchmarkParameters(t *testing.T) {
 
 	t.Run("nil parameter value in collection removes key", func(t *testing.T) {
 		t.Parallel()
-		benchmark := api.BenchmarkConfig{
+		benchmark := api.CollectionBenchmarkConfig{
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"k": nil},
 		}
-		job := []api.BenchmarkConfig{{
+		job := []api.EvaluationBenchmarkConfig{{
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"k": "job_val"},
 		}}
@@ -99,11 +99,11 @@ func TestMergeBenchmarkParameters(t *testing.T) {
 
 	t.Run("job entries with different provider are ignored", func(t *testing.T) {
 		t.Parallel()
-		benchmark := api.BenchmarkConfig{
+		benchmark := api.CollectionBenchmarkConfig{
 			ProviderID: "prov-other",
 			Parameters: map[string]any{"a": 1},
 		}
-		job := []api.BenchmarkConfig{{
+		job := []api.EvaluationBenchmarkConfig{{
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"noise": true},
 		}}
@@ -113,13 +113,56 @@ func TestMergeBenchmarkParameters(t *testing.T) {
 		}
 	})
 
+	t.Run("job override hardware_config is preserved", func(t *testing.T) {
+		t.Parallel()
+		benchmark := api.CollectionBenchmarkConfig{
+			Ref:        api.Ref{ID: "bench-1"},
+			ProviderID: "prov-a",
+		}
+		job := []api.EvaluationBenchmarkConfig{{
+			Ref:        api.Ref{ID: "bench-1"},
+			ProviderID: "prov-a",
+			HardwareConfig: &api.BenchmarkHardwareConfig{
+				HardwareProfileName: "default-profile",
+			},
+		}}
+		got := mergeBenchmarkParameters(benchmark, job)
+		if got.HardwareConfig == nil {
+			t.Fatal("expected hardware_config from collection override")
+		}
+		if got.HardwareConfig.HardwareProfileName != "default-profile" {
+			t.Fatalf("name = %q, want default-profile", got.HardwareConfig.HardwareProfileName)
+		}
+	})
+
+	t.Run("provider-level hardware_config when benchmark id omitted", func(t *testing.T) {
+		t.Parallel()
+		benchmark := api.CollectionBenchmarkConfig{
+			Ref:        api.Ref{ID: "bench-1"},
+			ProviderID: "prov-a",
+		}
+		job := []api.EvaluationBenchmarkConfig{{
+			ProviderID: "prov-a",
+			HardwareConfig: &api.BenchmarkHardwareConfig{
+				HardwareProfileName: "shared-profile",
+			},
+		}}
+		got := mergeBenchmarkParameters(benchmark, job)
+		if got.HardwareConfig == nil {
+			t.Fatal("expected provider-level hardware_config")
+		}
+		if got.HardwareConfig.HardwareProfileName != "shared-profile" {
+			t.Fatalf("name = %q, want shared-profile", got.HardwareConfig.HardwareProfileName)
+		}
+	})
+
 	t.Run("multiple job blocks same provider accumulate then collection overlays", func(t *testing.T) {
 		t.Parallel()
-		benchmark := api.BenchmarkConfig{
+		benchmark := api.CollectionBenchmarkConfig{
 			ProviderID: "prov-a",
 			Parameters: map[string]any{"third": "from_collection", "dup": "collection_wins"},
 		}
-		job := []api.BenchmarkConfig{
+		job := []api.EvaluationBenchmarkConfig{
 			{ProviderID: "prov-a", Parameters: map[string]any{"first": 1, "dup": "first"}},
 			{ProviderID: "prov-a", Parameters: map[string]any{"second": 2, "dup": "second"}},
 		}
@@ -150,7 +193,7 @@ func TestGetJobBenchmarks(t *testing.T) {
 		t.Parallel()
 		job := makeJob()
 		job.Collection = &api.CollectionRef{ID: "col-1"}
-		job.Benchmarks = []api.BenchmarkConfig{{ProviderID: "p", Ref: api.Ref{ID: "b"}}}
+		job.Benchmarks = []api.EvaluationBenchmarkConfig{{ProviderID: "p", Ref: api.Ref{ID: "b"}}}
 		_, err := GetJobBenchmarks(job, nil)
 		var se *serviceerrors.ServiceError
 		if !errors.As(err, &se) || se.MessageCode() != messages.InternalServerError {
@@ -165,7 +208,7 @@ func TestGetJobBenchmarks(t *testing.T) {
 		collection := &api.CollectionResource{
 			Resource: api.Resource{ID: "col-1"},
 			CollectionConfig: api.CollectionConfig{
-				Benchmarks: []api.BenchmarkConfig{},
+				Benchmarks: []api.CollectionBenchmarkConfig{},
 			},
 		}
 		_, err := GetJobBenchmarks(job, collection)
@@ -189,7 +232,7 @@ func TestGetJobBenchmarks(t *testing.T) {
 	t.Run("no collection returns job benchmarks unchanged", func(t *testing.T) {
 		t.Parallel()
 		job := makeJob()
-		want := []api.BenchmarkConfig{{ProviderID: "p", Ref: api.Ref{ID: "b1"}}}
+		want := []api.EvaluationBenchmarkConfig{{ProviderID: "p", Ref: api.Ref{ID: "b1"}}}
 		job.Benchmarks = want
 		got, err := GetJobBenchmarks(job, nil)
 		if err != nil {
@@ -204,7 +247,7 @@ func TestGetJobBenchmarks(t *testing.T) {
 		t.Parallel()
 		job := makeJob()
 		job.Collection = &api.CollectionRef{ID: ""}
-		want := []api.BenchmarkConfig{{ProviderID: "p", Ref: api.Ref{ID: "only-job"}}}
+		want := []api.EvaluationBenchmarkConfig{{ProviderID: "p", Ref: api.Ref{ID: "only-job"}}}
 		job.Benchmarks = want
 		got, err := GetJobBenchmarks(job, &api.CollectionResource{})
 		if err != nil {
@@ -218,21 +261,23 @@ func TestGetJobBenchmarks(t *testing.T) {
 	t.Run("collection resolves and merges job parameters per benchmark", func(t *testing.T) {
 		t.Parallel()
 		job := makeJob()
-		job.Collection = &api.CollectionRef{ID: "col-1"}
-		job.Benchmarks = []api.BenchmarkConfig{
-			{
-				ProviderID: "prov-a-ref",
-				Parameters: map[string]any{"shared": "from_job_a", "only_a": 1},
-			},
-			{
-				ProviderID: "prov-b-ref",
-				Parameters: map[string]any{"shared": "from_job_b"},
+		job.Collection = &api.CollectionRef{
+			ID: "col-1",
+			Benchmarks: []api.EvaluationBenchmarkConfig{
+				{
+					ProviderID: "prov-a-ref",
+					Parameters: map[string]any{"shared": "from_job_a", "only_a": 1},
+				},
+				{
+					ProviderID: "prov-b-ref",
+					Parameters: map[string]any{"shared": "from_job_b"},
+				},
 			},
 		}
 		collection := &api.CollectionResource{
 			Resource: api.Resource{ID: "col-1"},
 			CollectionConfig: api.CollectionConfig{
-				Benchmarks: []api.BenchmarkConfig{
+				Benchmarks: []api.CollectionBenchmarkConfig{
 					{
 						Ref:        api.Ref{ID: "a-ref"},
 						ProviderID: "prov-a-ref",
@@ -262,7 +307,7 @@ func TestGetJobBenchmarks(t *testing.T) {
 		if !reflect.DeepEqual(got[1].Parameters, want1) {
 			t.Fatalf("second benchmark parameters = %#v, want %#v", got[1].Parameters, want1)
 		}
-		if got[0].Ref.ID != "a-ref" || got[1].Ref.ID != "b-ref" {
+		if got[0].ID != "a-ref" || got[1].ID != "b-ref" {
 			t.Fatalf("Refs = %+v, %+v", got[0].Ref, got[1].Ref)
 		}
 	})

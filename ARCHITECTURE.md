@@ -24,7 +24,7 @@ The Python SDK, community adapters, and end-user tutorials live in **other** Eva
 ## High-level request flow
 
 1. **`cmd/eval-hub/main.go`** constructs the logger, loads config, builds the HTTP server, runs until shutdown (SIGINT/SIGTERM).
-2. **`internal/eval_hub/server`** registers routes on `net/http.ServeMux`, applies middleware (metrics, auth, CORS as configured), and for API routes builds an **`ExecutionContext`** per request.
+2. **`internal/eval_hub/server`** registers routes on `net/http.ServeMux`, applies middleware (metrics, CORS in local mode), and for API routes builds an **`ExecutionContext`** per request.
 3. **`internal/eval_hub/handlers`** implements REST semantics: validation, storage calls, optional **MLflow** experiment setup, and delegation to a **`Runtime`** when a job should run.
 4. **`internal/eval_hub/storage`** persists tenants’ evaluations, providers, collections, etc. The active backend is **SQL** (SQLite or PostgreSQL) behind **`abstractions.Storage`**.
 5. **`internal/eval_hub/runtimes`** implements **`abstractions.Runtime`** (e.g. local processes, Kubernetes Jobs). Runtimes receive a narrow **`RuntimeStorage`** surface for `GetProvider` and benchmark status updates so orchestration stays decoupled from full storage access.
@@ -44,6 +44,8 @@ Domain types are largely **`pkg/api`** structs; errors to clients are shaped via
 ## ExecutionContext (`internal/eval_hub/executioncontext`)
 
 Evaluation handlers take **`ExecutionContext`** (not raw `*http.Request` alone): request ID, tenant, user, logger, cancelable context, and service config. That keeps logging fields consistent and avoids threading globals. Basic routes (health, OpenAPI) may use plain `http` handlers.
+
+In cluster deployments, **kube-rbac-proxy** performs authentication and authorization, then forwards API requests to eval-hub with **`X-Tenant`** (namespace) and **`X-User`** (authenticated identity). eval-hub requires both headers on evaluation API routes in cluster mode; **local mode** (`--local`) does not require them. **`GET /api/v1/health`** does not require identity headers (probe-friendly) and omits build/version fields. eval-hub does not validate Bearer tokens itself.
 
 ---
 
@@ -72,7 +74,8 @@ Kubernetes **job pods** use **`sidecar_config.json`** (not the server’s main C
 
 ## Observability
 
-- **`internal/eval_hub/metrics`** — Prometheus instrumentation; **`/metrics`** on the server.
+- **`internal/eval_hub/metrics`** — Prometheus metric definitions (request counters, duration histograms). The metrics middleware wraps the main API router to record observations.
+- **`internal/eval_hub/server/metrics_server.go`** — Dedicated HTTP server for Prometheus scraping. Serves **only** `/metrics` on a separate port (default 8081, configurable via `METRICS_PORT`) bound to `0.0.0.0`. This port is cluster-internal only (no Route, no auth) so that Prometheus can scrape without going through kube-rbac-proxy. In **local mode**, `/metrics` is additionally served on the main API router for FVT compatibility.
 - **OpenTelemetry** — Optional tracing/metrics wiring from service config (`internal/eval_hub/config`, handler helpers as applicable).
 
 Logging uses **slog** with **`internal/logging`** enriching logs from the incoming request (request ID, method, URI, etc.).

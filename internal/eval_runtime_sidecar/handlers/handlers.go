@@ -1,35 +1,26 @@
 package handlers
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
 	"github.com/eval-hub/eval-hub/internal/eval_runtime_sidecar/proxy"
+	"github.com/eval-hub/eval-hub/internal/runtimeenv"
+	"github.com/eval-hub/eval-hub/pkg/api"
 )
-
-const ServiceAccountTokenPathDefault = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-const MLFlowTokenPathDefault = "/var/run/secrets/mlflow/token"
-
-// OCIAuthConfigPathDefault is the default path for the registry auth config file. Must match the OCI secret
-// mount path on adapter and sidecar: internal/runtimes/k8s/job_builders.go ociCredentialsMountPath.
-const OCIAuthConfigPathDefault = "/etc/evalhub/.docker/config.json"
-
-// JobSpecPathDefault is the default path for the job spec file. Must match the job-spec mount on the sidecar:
-// internal/runtimes/k8s/job_builders.go jobSpecMountPath + subPath jobSpecFileName.
-const JobSpecPathDefault = "/meta/job.json"
-
-// mlflowAPIPathPrefix is the path prefix routed to the MLflow tracking proxy (any suffix allowed).
-const mlflowAPIPathPrefix = "/api/2.0/mlflow"
-
-func isMLflowProxyPath(path string) bool {
-	return strings.HasPrefix(path, mlflowAPIPathPrefix)
-}
 
 // Handlers holds service state for HTTP handlers.
 // Reverse proxies are created once at startup and reused for all requests.
@@ -41,138 +32,242 @@ type Handlers struct {
 	ociProxy         *httputil.ReverseProxy
 	ociTokenProducer *proxy.OCITokenProducer // created once at startup for OCI auth
 	ociRepository    string                  // from job spec; used to route requests to /registry/{ociRepository}
+	modelProxy       http.Handler            // k8s: credential-injection proxy; local: per-job routing proxy
+
+	// gitSHA is the commit SHA from .git-metadata (isGitJob only). Best-effort load in New();
+	// if still empty, tryLoadGitSHA retries on each events POST until success, then the value
+	// is read-only. All reads and writes go through gitSHAMu so concurrent events POSTs
+	// observe a consistent value.
+	gitSHAMu        sync.Mutex
+	gitSHA          string
+	gitMetadataPath string // empty means runtimeenv.GitMetadataFile; tests may override
 }
 
-func New(config *config.Config, logger *slog.Logger) (*Handlers, error) {
-	evalHubProxy, err := newEvalhubProxy(config, logger)
+// New creates handlers and builds reverse proxies for eval-hub, MLflow, OCI, and optionally model.
+// The ctx parameter controls the lifetime of background goroutines (e.g. local mode cache sweep).
+func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*Handlers, error) {
+	evalHubProxy, err := newEvalhubProxy(cfg, logger)
 	if err != nil {
 		return nil, err
 	}
 
-	mlflowProxy, err := newMlflowProxy(config, logger)
-	if err != nil {
-		return nil, err
+	var mlflowProxy *httputil.ReverseProxy
+	var ociProxy *httputil.ReverseProxy
+	var ociTokenProducer *proxy.OCITokenProducer
+	var ociRepository string
+	if !cfg.Sidecar.LocalMode {
+		mlflowProxy, err = newMlflowProxy(cfg, logger)
+		if err != nil {
+			return nil, err
+		}
+		ociProxy, ociTokenProducer, ociRepository, err = newOciProxy(cfg, logger)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		logger.Info("Local mode: skipping MLflow and OCI proxy initialization")
 	}
 
-	ociProxy, ociTokenProducer, ociRepository, err := newOciProxy(config, logger)
-	if err != nil {
-		return nil, err
+	var modelProxy http.Handler
+	if cfg.Sidecar.LocalMode {
+		modelProxy = newLocalModelProxy(ctx, cfg.Sidecar.Local, logger)
+		logger.Info("Local model proxy enabled with per-job routing")
+	} else {
+		rp, rpErr := newModelProxy(cfg, logger)
+		if rpErr != nil {
+			return nil, rpErr
+		}
+		if rp != nil {
+			modelProxy = rp
+		}
 	}
 
-	return &Handlers{
+	h := &Handlers{
 		logger:           logger,
-		serviceConfig:    config,
+		serviceConfig:    cfg,
 		evalHubProxy:     evalHubProxy,
 		mlflowProxy:      mlflowProxy,
 		ociProxy:         ociProxy,
 		ociTokenProducer: ociTokenProducer,
 		ociRepository:    ociRepository,
-	}, nil
+		modelProxy:       modelProxy,
+	}
+
+	// Best-effort read of .git-metadata at startup for git-source jobs (KEP-753: init has
+	// exited before this container starts). If the file is missing or empty, tryLoadGitSHA
+	// retries on subsequent events POSTs until a SHA is loaded.
+	if h.isGitJob() {
+		h.tryLoadGitSHA()
+		if sha := h.currentGitSHA(); sha == "" {
+			logger.Warn("git metadata not available at startup; will retry on status events",
+				"path", h.gitMetadataFile())
+		} else {
+			logger.Info("git commit SHA loaded at startup", "sha", sha)
+		}
+	}
+
+	return h, nil
 }
 
-func newMlflowProxy(config *config.Config, logger *slog.Logger) (*httputil.ReverseProxy, error) {
-	mlflowTrackingURI := ""
-	if config.MLFlow != nil {
-		mlflowTrackingURI = strings.TrimSpace(config.MLFlow.TrackingURI)
-	}
-	if mlflowTrackingURI == "" {
-		logger.Warn("mlflow.tracking_uri is not set in sidecar config")
-		return nil, nil
-	}
-	mlflowHTTPClient, err := proxy.NewMLFlowHTTPClient(config, config.IsOTELEnabled(), logger)
-	if err != nil {
-		logger.Error("failed to create mlflow HTTP client", "error", err)
-		return nil, fmt.Errorf("failed to create mlflow HTTP client: %w", err)
-	}
-	mlflowTarget, err := url.Parse(strings.TrimSuffix(mlflowTrackingURI, "/"))
-	if err != nil {
-		return nil, fmt.Errorf("invalid mlflow.tracking_uri: %w", err)
-	}
-
-	mlflowProxy := proxy.NewReverseProxy(mlflowTarget, mlflowHTTPClient, logger, nil)
-	return mlflowProxy, nil
+// HandleHealth responds OK for liveness.
+func (h *Handlers) HandleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
 }
 
-func newEvalhubProxy(config *config.Config, logger *slog.Logger) (*httputil.ReverseProxy, error) {
-	evalHubHTTPClient, err := proxy.NewEvalHubHTTPClient(config, config.IsOTELEnabled(), logger)
-	if err != nil {
-		logger.Error("failed to create eval-hub HTTP client", "error", err)
-		return nil, fmt.Errorf("failed to create eval-hub HTTP client: %w", err)
-	}
-	evalHubBaseURL := ""
-	if config.Sidecar != nil && config.Sidecar.EvalHub != nil {
-		evalHubBaseURL = strings.TrimSpace(config.Sidecar.EvalHub.BaseURL)
-	}
-	if evalHubBaseURL == "" {
-		return nil, fmt.Errorf("eval_hub.base_url is not set in sidecar config")
-	}
-	evalHubTarget, err := url.Parse(strings.TrimSuffix(evalHubBaseURL, "/"))
-	if err != nil {
-		return nil, fmt.Errorf("invalid EVALHUB_URL: %w", err)
-	}
-	evalHubProxy := proxy.NewReverseProxy(evalHubTarget, evalHubHTTPClient, logger, nil)
-	return evalHubProxy, nil
-}
-
-func newOciProxy(config *config.Config, logger *slog.Logger) (*httputil.ReverseProxy, *proxy.OCITokenProducer, string, error) {
-	if config == nil || config.Sidecar == nil || config.Sidecar.OCI == nil {
-		return nil, nil, "", nil
-	}
-	jobSpecPath := os.Getenv("JOB_SPEC_PATH")
-	if jobSpecPath == "" {
-		jobSpecPath = JobSpecPathDefault
-	}
-	host, repository, err := proxy.GetOCICoordinatesFromJobSpec(jobSpecPath)
-	if err != nil {
-		logger.Debug("OCI disabled: could not read job spec for OCI coordinates", "path", jobSpecPath, "error", err)
-		return nil, nil, "", nil
-	}
-	if host == "" {
-		logger.Debug("OCI disabled: job spec has no OCI exports or oci_host", "path", jobSpecPath)
-		return nil, nil, "", nil
-	}
-	ociHTTPClient, err := proxy.NewOCIHTTPClient(config, config.IsOTELEnabled(), logger)
-	if err != nil {
-		logger.Error("failed to create OCI HTTP client", "error", err)
-		return nil, nil, "", fmt.Errorf("failed to create OCI HTTP client: %w", err)
-	}
-	if ociHTTPClient == nil {
-		return nil, nil, "", fmt.Errorf("OCI HTTP client is required for OCI proxy")
-	}
-	ociSecretMountPath := os.Getenv("OCI_AUTH_CONFIG_PATH")
-	if ociSecretMountPath == "" {
-		ociSecretMountPath = OCIAuthConfigPathDefault
-	}
-	tokenProducer, err := proxy.LoadTokenProducerFromOCISecret(ociSecretMountPath, host, repository, ociHTTPClient)
-	if err != nil {
-		logger.Error("failed to create OCI token producer from OCI secret", "path", ociSecretMountPath, "error", err)
-		return nil, nil, "", fmt.Errorf("OCI token producer: %w", err)
-	}
-	ociTarget, err := url.Parse(strings.TrimSuffix(host, "/"))
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("invalid OCI registry host from job spec %q: %w", host, err)
-	}
-	rp := proxy.NewReverseProxy(ociTarget, ociHTTPClient, logger, func(resp *http.Response) error {
-		proxy.ModifyOCIRegistryResponse(resp, logger, tokenProducer)
-		return nil
-	})
-	return rp, tokenProducer, repository, nil
-}
-
+// HandleProxyCall routes the request to the correct reverse proxy (Eval Hub API, MLflow, or OCI).
+// For git-source jobs, it injects the resolved commit SHA into every BenchmarkStatusEvent POST.
+// The SHA is loaded from .git-metadata at startup when possible, and retried while still empty.
 func (h *Handlers) HandleProxyCall(w http.ResponseWriter, r *http.Request) {
+	if h.isGitJob() && r.Method == http.MethodPost && isEventsPath(r.RequestURI) {
+		r = h.maybeInjectResolvedSHA(r)
+	}
+
 	proxyHandler, tokenParams, err := h.parseProxyCall(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+
 	ctx := proxy.ContextWithAuthInput(r.Context(), *tokenParams)
 	ctx = proxy.ContextWithOriginalRequest(ctx, r)
 	r = r.WithContext(ctx)
 	proxyHandler.ServeHTTP(w, r)
 }
 
+// isGitJob reports whether the sidecar is running for a git-source job.
+func (h *Handlers) isGitJob() bool {
+	return h.serviceConfig != nil &&
+		h.serviceConfig.Sidecar != nil &&
+		h.serviceConfig.Sidecar.InitContainer != nil &&
+		h.serviceConfig.Sidecar.InitContainer.IsGitJob
+}
+
+var eventsPathRe = regexp.MustCompile(`^/api/v1/evaluations/jobs/[^/]+/events$`)
+
+// isEventsPath returns true when the path is exactly a job events endpoint.
+func isEventsPath(uri string) bool {
+	return eventsPathRe.MatchString(requestPathForRouting(uri))
+}
+
+// maybeInjectResolvedSHA ensures a commit SHA is loaded (retrying if still empty), then injects
+// it into JobMeta.ResolvedSHA on every BenchmarkStatusEvent body. If the SHA is still unavailable,
+// any client-supplied job_meta.resolved_sha is stripped so a failed metadata read cannot become a
+// forge path. The server skips persist if the SHA is already stored. Non-BenchmarkStatusEvent
+// bodies are unchanged.
+func (h *Handlers) maybeInjectResolvedSHA(r *http.Request) *http.Request {
+	h.tryLoadGitSHA()
+
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		h.logger.Error("failed to read request body for resolved SHA injection", "error", err)
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+		return r
+	}
+	_ = r.Body.Close()
+
+	var ev api.StatusEvent
+	if json.Unmarshal(rawBody, &ev) != nil || ev.BenchmarkStatusEvent == nil {
+		// Not a BenchmarkStatusEvent — restore body and skip injection.
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+		return r
+	}
+
+	sha := h.currentGitSHA()
+	clientSHA := ""
+	if ev.BenchmarkStatusEvent.JobMeta != nil {
+		clientSHA = ev.BenchmarkStatusEvent.JobMeta.ResolvedSHA
+	}
+	if sha != "" {
+		ev.BenchmarkStatusEvent.JobMeta = &api.JobMeta{ResolvedSHA: sha}
+	} else if clientSHA == "" {
+		// Nothing to inject or strip.
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+		return r
+	} else {
+		// Metadata still missing — drop any client-supplied SHA.
+		ev.BenchmarkStatusEvent.JobMeta = nil
+	}
+
+	injected, err := json.Marshal(ev)
+	if err != nil {
+		h.logger.Error("failed to marshal status event with resolved SHA", "error", err)
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+		return r
+	}
+
+	if sha != "" {
+		h.logger.Info("injected resolved SHA into status event", "sha", sha)
+	}
+	newReq := r.Clone(r.Context())
+	newReq.Body = io.NopCloser(bytes.NewReader(injected))
+	newReq.ContentLength = int64(len(injected))
+	return newReq
+}
+
+// currentGitSHA returns the loaded commit SHA under gitSHAMu.
+func (h *Handlers) currentGitSHA() string {
+	h.gitSHAMu.Lock()
+	defer h.gitSHAMu.Unlock()
+	return h.gitSHA
+}
+
+// tryLoadGitSHA reads .git-metadata when gitSHA is still empty. After a successful load the
+// SHA is never re-read. Safe under concurrent events POSTs.
+func (h *Handlers) tryLoadGitSHA() {
+	h.gitSHAMu.Lock()
+	defer h.gitSHAMu.Unlock()
+	if h.gitSHA != "" {
+		return
+	}
+	path := h.gitMetadataFile()
+	sha, err := readGitMetadata(path)
+	if err != nil {
+		h.logger.Debug("git metadata not ready yet", "path", path, "error", err)
+		return
+	}
+	if sha == "" {
+		h.logger.Debug("git metadata file present but empty", "path", path)
+		return
+	}
+	h.gitSHA = sha
+	h.logger.Info("git commit SHA loaded", "sha", sha, "path", path)
+}
+
+func (h *Handlers) gitMetadataFile() string {
+	if h.gitMetadataPath != "" {
+		return h.gitMetadataPath
+	}
+	return runtimeenv.GitMetadataFile
+}
+
+// readGitMetadata reads the commit SHA written by the init container.
+// Reads are confined to the metadata directory via os.Root.
+func readGitMetadata(path string) (string, error) {
+	clean := filepath.Clean(path)
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if !filepath.IsLocal(base) {
+		return "", fmt.Errorf("invalid git metadata path: %q", path)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	data, err := root.ReadFile(base)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
 // requestPathForRouting returns the URL path only (no query or fragment) for proxy routing.
 func requestPathForRouting(uri string) string {
+	// Strip query/fragment first so invalid characters there cannot poison the path
+	// when url.Parse fails (e.g. control bytes in the query).
+	if i := strings.IndexAny(uri, "?#"); i >= 0 {
+		uri = uri[:i]
+	}
 	u, err := url.Parse(uri)
 	if err != nil {
 		return uri
@@ -180,80 +275,24 @@ func requestPathForRouting(uri string) string {
 	return u.EscapedPath()
 }
 
-func splitPathSegments(p string) []string {
-	p = strings.Trim(p, "/")
-	if p == "" {
-		return nil
-	}
-	parts := strings.Split(p, "/")
-	out := parts[:0]
-	for _, s := range parts {
-		if s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func pathSegmentsEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// ociRouteMatch returns true if the request should be routed to the OCI proxy.
-// Matching uses only the path (query and fragment are ignored). The job-spec repository
-// must appear as a full consecutive sequence of path segments, either at the start of
-// the path or immediately after a "v2" segment (OCI distribution API), e.g. /v2/org/repo/...
-// matches repo "org/repo" but /v2/ac/org/repo/... does not.
-func (h *Handlers) ociRouteMatch(uri string) bool {
-	if h.ociRepository == "" {
-		return false
-	}
-	path := requestPathForRouting(uri)
-	repoParts := splitPathSegments(h.ociRepository)
-	if len(repoParts) == 0 {
-		return false
-	}
-	pathParts := splitPathSegments(path)
-	if len(pathParts) < len(repoParts) {
-		return false
-	}
-	n := len(repoParts)
-	for i := 0; i+n <= len(pathParts); i++ {
-		if !pathSegmentsEqual(pathParts[i:i+n], repoParts) {
-			continue
-		}
-		if i == 0 || pathParts[i-1] == "v2" {
-			return true
-		}
-	}
-	return false
-}
-
-func (h *Handlers) parseProxyCall(r *http.Request) (*httputil.ReverseProxy, *proxy.AuthTokenInput, error) {
+func (h *Handlers) parseProxyCall(r *http.Request) (http.Handler, *proxy.AuthTokenInput, error) {
 	switch {
 	case strings.HasPrefix(r.RequestURI, "/api/v1/evaluations/"):
 		ehClientConfig := h.serviceConfig.Sidecar.EvalHub
 		if ehClientConfig != nil {
-			return h.evalHubProxy, &proxy.AuthTokenInput{
-				TargetEndpoint:    "eval-hub",
-				AuthTokenPath:     ServiceAccountTokenPathDefault,
-				AuthToken:         ehClientConfig.Token,
-				TokenCacheTimeout: ehClientConfig.TokenCacheTimeout,
-			}, nil
+			input := proxy.AuthTokenInput{TargetEndpoint: "eval-hub"}
+			if !h.serviceConfig.Sidecar.LocalMode {
+				input.AuthTokenPath = ServiceAccountAuthFileDefault
+				input.AuthToken = ehClientConfig.Token
+				input.TokenCacheTimeout = ehClientConfig.TokenCacheTimeout
+			}
+			return h.evalHubProxy, &input, nil
 		}
 		return nil, nil, fmt.Errorf("eval-hub proxy is not configured")
 
 	case isMLflowProxyPath(requestPathForRouting(r.RequestURI)):
 		if h.serviceConfig.MLFlow != nil && strings.TrimSpace(h.serviceConfig.MLFlow.TrackingURI) != "" && h.mlflowProxy != nil {
-			tokenPath := MLFlowTokenPathDefault
+			tokenPath := MLFlowAuthFileDefault
 			if h.serviceConfig.Sidecar != nil && h.serviceConfig.Sidecar.MLFlow != nil {
 				if p := strings.TrimSpace(h.serviceConfig.Sidecar.MLFlow.TokenPath); p != "" {
 					tokenPath = p
@@ -267,8 +306,7 @@ func (h *Handlers) parseProxyCall(r *http.Request) (*httputil.ReverseProxy, *pro
 		return nil, nil, fmt.Errorf("mlflow proxy is not configured")
 
 	case h.ociRouteMatch(r.RequestURI):
-		ociConfig := h.serviceConfig.Sidecar.OCI
-		if ociConfig != nil && h.ociProxy != nil {
+		if h.ociProxy != nil {
 			// Reuse the TokenProducer created at startup; token cache and refresh in resolveOCIAuthToken.
 			return h.ociProxy, &proxy.AuthTokenInput{
 				TargetEndpoint:   "oci",
@@ -277,7 +315,14 @@ func (h *Handlers) parseProxyCall(r *http.Request) (*httputil.ReverseProxy, *pro
 			}, nil
 		}
 		return nil, nil, fmt.Errorf("oci proxy is not configured")
+	// Model credential-injection proxy is the catch-all: when configured, any request
+	// not matched by the specific prefixes above is forwarded to the model target URL.
+	// The model proxy's Rewrite function performs ref-token substitution and dynamic URL
+	// routing; it does not use AuthTokenInput, so an empty value is returned.
 	default:
+		if h.modelProxy != nil {
+			return h.modelProxy, &proxy.AuthTokenInput{}, nil
+		}
 		return nil, nil, fmt.Errorf("unknown proxy call: %s", r.RequestURI)
 	}
 }

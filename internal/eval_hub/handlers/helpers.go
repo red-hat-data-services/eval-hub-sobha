@@ -11,7 +11,7 @@ import (
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/executioncontext"
-	"github.com/eval-hub/eval-hub/internal/eval_hub/http_wrappers"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/httpwrappers"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
 	"github.com/eval-hub/eval-hub/pkg/api"
@@ -23,7 +23,7 @@ type allowedPatch struct {
 	Prefix bool
 }
 
-func CreatePage(ctx *executioncontext.ExecutionContext, total int, offset int, limit int, r http_wrappers.RequestWrapper) (*api.Page, error) {
+func CreatePage(ctx *executioncontext.ExecutionContext, total int, offset int, limit int, r httpwrappers.RequestWrapper) (*api.Page, error) {
 	// Calculate pagination info
 	hasNext := offset+limit < total
 	var nextHref *api.HRef
@@ -59,7 +59,7 @@ func DecodeParam(v string) string {
 	return decoded
 }
 
-func GetParam[T string | int | bool](r http_wrappers.RequestWrapper, name string, optional bool, defaultValue T) (T, error) {
+func GetParam[T string | int | bool](r httpwrappers.RequestWrapper, name string, optional bool, defaultValue T) (T, error) {
 	rawValues := r.Query(name)
 	// Ignore empty repeated query values before joining
 	values := make([]string, 0, len(rawValues))
@@ -125,7 +125,7 @@ func CheckScope(filter *abstractions.QueryFilter) error {
 	return nil
 }
 
-func CommonListFilters(r http_wrappers.RequestWrapper, extraParams ...string) (*abstractions.QueryFilter, error) {
+func CommonListFilters(r httpwrappers.RequestWrapper, extraParams ...string) (*abstractions.QueryFilter, error) {
 	// note that a user can not search by tenant
 	limit, err := GetParam(r, "limit", true, 50)
 	if err != nil {
@@ -181,7 +181,7 @@ func CommonListFilters(r http_wrappers.RequestWrapper, extraParams ...string) (*
 	}, nil
 }
 
-func getAllParams(r http_wrappers.RequestWrapper, allowedParams ...string) []string {
+func getAllParams(r httpwrappers.RequestWrapper, allowedParams ...string) []string {
 	uri, err := url.Parse(r.URI())
 	if err != nil {
 		return []string{}
@@ -229,7 +229,7 @@ func (h *Handlers) verifyPatches(ctx context.Context, patches api.Patch, allowed
 
 // GetJobBenchmarks returns the effective benchmark list for a job:
 // from the job's collection when set, otherwise from job.Benchmarks.
-func GetJobBenchmarks(job *api.EvaluationJobResource, collection *api.CollectionResource) ([]api.BenchmarkConfig, error) {
+func GetJobBenchmarks(job *api.EvaluationJobResource, collection *api.CollectionResource) ([]api.EvaluationBenchmarkConfig, error) {
 	if job.Collection != nil && job.Collection.ID != "" {
 		if collection == nil {
 			return nil, serviceerrors.NewServiceError(
@@ -243,9 +243,9 @@ func GetJobBenchmarks(job *api.EvaluationJobResource, collection *api.Collection
 				"CollectionID", job.Collection.ID,
 			)
 		}
-		var mergedBenchmarks []api.BenchmarkConfig
+		var mergedBenchmarks []api.EvaluationBenchmarkConfig
 		for _, benchmark := range collection.Benchmarks {
-			benchmark := mergeBenchmarkParameters(benchmark, job.Benchmarks)
+			benchmark := mergeBenchmarkParameters(benchmark, job.Collection.Benchmarks)
 			mergedBenchmarks = append(mergedBenchmarks, benchmark)
 		}
 		return mergedBenchmarks, nil
@@ -259,7 +259,7 @@ func GetJobBenchmarks(job *api.EvaluationJobResource, collection *api.Collection
 	return job.Benchmarks, nil
 }
 
-func mergeBenchmarkParameters(benchmark api.BenchmarkConfig, jobBenchmarks []api.BenchmarkConfig) api.BenchmarkConfig {
+func mergeBenchmarkParameters(benchmark api.CollectionBenchmarkConfig, jobBenchmarks []api.EvaluationBenchmarkConfig) api.EvaluationBenchmarkConfig {
 	parameters := map[string]any{}
 	for _, jobBenchmark := range jobBenchmarks {
 		if jobBenchmark.ProviderID == benchmark.ProviderID {
@@ -273,14 +273,38 @@ func mergeBenchmarkParameters(benchmark api.BenchmarkConfig, jobBenchmarks []api
 			parameters[key] = value
 		}
 	}
-	return api.BenchmarkConfig{
-		Ref:          benchmark.Ref,
-		ProviderID:   benchmark.ProviderID,
-		Weight:       benchmark.Weight,
-		PrimaryScore: benchmark.PrimaryScore,
-		PassCriteria: benchmark.PassCriteria,
-		TestDataRef:  benchmark.TestDataRef,
-		Parameters:   parameters,
+	// pick up TestDataRef and HardwareConfig from the job override if provided
+	testDataRef := benchmark.TestDataRef
+	var hardwareConfig *api.BenchmarkHardwareConfig
+
+	for _, jobBenchmark := range jobBenchmarks {
+		if jobBenchmark.ID == benchmark.ID && jobBenchmark.ProviderID == benchmark.ProviderID {
+			if jobBenchmark.TestDataRef != nil {
+				testDataRef = jobBenchmark.TestDataRef
+			}
+			if jobBenchmark.HardwareConfig != nil {
+				hardwareConfig = jobBenchmark.HardwareConfig
+			}
+			break
+		}
+	}
+	if hardwareConfig == nil {
+		for _, jobBenchmark := range jobBenchmarks {
+			if jobBenchmark.ProviderID == benchmark.ProviderID && jobBenchmark.ID == "" && jobBenchmark.HardwareConfig != nil {
+				hardwareConfig = jobBenchmark.HardwareConfig
+				break
+			}
+		}
+	}
+	return api.EvaluationBenchmarkConfig{
+		Ref:            benchmark.Ref,
+		ProviderID:     benchmark.ProviderID,
+		Weight:         benchmark.Weight,
+		PrimaryScore:   benchmark.PrimaryScore,
+		PassCriteria:   benchmark.PassCriteria,
+		HardwareConfig: hardwareConfig,
+		TestDataRef:    testDataRef,
+		Parameters:     parameters,
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
-	se "github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/storage/sql/shared"
 	"github.com/eval-hub/eval-hub/pkg/api"
 )
@@ -22,6 +21,12 @@ func (s *sqlStorage) CreateCollection(collection *api.CollectionResource) error 
 }
 
 func (s *sqlStorage) createCollectionTxn(txn *sql.Tx, collection *api.CollectionResource) error {
+	if collection.Resource.CreatedAt.IsZero() {
+		collection.Resource.CreatedAt = time.Now()
+	}
+	if collection.Resource.UpdatedAt.IsZero() {
+		collection.Resource.UpdatedAt = collection.Resource.CreatedAt
+	}
 	collectionJSON, err := s.createCollectionEntity(collection)
 	if err != nil {
 		return serviceerrors.NewServiceError(messages.InternalServerError, "Error", err)
@@ -56,16 +61,16 @@ func (s *sqlStorage) getCollectionTransactional(txn *sql.Tx, id string) (*api.Co
 	err := s.queryRow(txn, selectQuery, selectArgs...).Scan(queryArgs...)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return nil, se.NewServiceError(messages.ResourceNotFound, "Type", "collection", "ResourceId", id)
+			return nil, serviceerrors.NewServiceError(messages.ResourceNotFound, "Type", "collection", "ResourceId", id)
 		}
 		// For now we differentiate between no rows found and other errors but this might be confusing
 		s.logger.Error("Failed to get collection", "error", err, "id", id)
-		return nil, se.NewServiceError(messages.DatabaseOperationFailed, "Type", "collection", "ResourceId", id, "Error", err.Error())
+		return nil, serviceerrors.NewServiceError(messages.DatabaseOperationFailed, "Type", "collection", "ResourceId", id, "Error", err.Error())
 	}
 
 	// now check that the tenant_id is allowed to see this resource
 	if !s.isVisibleResource(&query.Resource) {
-		return nil, se.NewServiceError(messages.ResourceNotFound, "Type", "collection", "ResourceId", id)
+		return nil, serviceerrors.NewServiceError(messages.ResourceNotFound, "Type", "collection", "ResourceId", id)
 	}
 
 	// Unmarshal the entity JSON into EvaluationJobConfig
@@ -73,7 +78,7 @@ func (s *sqlStorage) getCollectionTransactional(txn *sql.Tx, id string) (*api.Co
 	err = json.Unmarshal([]byte(query.EntityJSON), &collectionConfig)
 	if err != nil {
 		s.logger.Error("Failed to unmarshal collection config", "error", err, "id", id)
-		return nil, se.NewServiceError(messages.JSONUnmarshalFailed, "Type", "collection", "Error", err.Error())
+		return nil, serviceerrors.NewServiceError(messages.JSONUnmarshalFailed, "Type", "collection", "Error", err.Error())
 	}
 
 	collectionResource := api.CollectionResource{
@@ -85,8 +90,11 @@ func (s *sqlStorage) getCollectionTransactional(txn *sql.Tx, id string) (*api.Co
 }
 
 func (s *sqlStorage) GetCollections(filter *abstractions.QueryFilter) (*abstractions.QueryResults[api.CollectionResource], error) {
-	var txn *sql.Tx
-	return listEntities[api.CollectionResource](s, txn, shared.TABLE_COLLECTIONS, filter)
+	return s.getCollectionsTransactional(nil, filter)
+}
+
+func (s *sqlStorage) getCollectionsTransactional(txn *sql.Tx, filter *abstractions.QueryFilter) (*abstractions.QueryResults[api.CollectionResource], error) {
+	return listEntities[api.CollectionResource](s, txn, shared.TableCollections, filter)
 }
 
 func (s *sqlStorage) UpdateCollection(id string, collection *api.CollectionConfig) (*api.CollectionResource, error) {
@@ -98,7 +106,7 @@ func (s *sqlStorage) UpdateCollection(id string, collection *api.CollectionConfi
 			return err
 		}
 		if persistedCollection.Resource.IsSystemResource() {
-			return se.NewServiceError(
+			return serviceerrors.NewServiceError(
 				messages.ReadOnlyCollection,
 				"CollectionID", id,
 			)
@@ -121,7 +129,7 @@ func (s *sqlStorage) updateCollectionTransactional(txn *sql.Tx, collectionID str
 	if err != nil {
 		return serviceerrors.NewServiceError(messages.InternalServerError, "Error", err)
 	}
-	updateCollectionStatement, args := s.statementsFactory.CreateUpdateEntityStatement(s.tenant, shared.TABLE_COLLECTIONS, collectionID, string(collectionJSON), nil)
+	updateCollectionStatement, args := s.statementsFactory.CreateUpdateEntityStatement(s.tenant, shared.TableCollections, collectionID, string(collectionJSON), nil)
 	_, err = s.exec(txn, updateCollectionStatement, args...)
 	if err != nil {
 		return serviceerrors.WithRollback(err)
@@ -130,12 +138,12 @@ func (s *sqlStorage) updateCollectionTransactional(txn *sql.Tx, collectionID str
 }
 
 func (s *sqlStorage) deleteCollectionTxn(txn *sql.Tx, id string) error {
-	deleteQuery, args := s.statementsFactory.CreateDeleteEntityStatement(s.tenant, shared.TABLE_COLLECTIONS, id)
+	deleteQuery, args := s.statementsFactory.CreateDeleteEntityStatement(s.tenant, shared.TableCollections, id)
 
 	_, err := s.exec(txn, deleteQuery, args...)
 	if err != nil {
 		s.logger.Error("Failed to delete collection", "error", err, "id", id)
-		return se.NewServiceError(messages.DatabaseOperationFailed, "Type", "collection", "ResourceId", id, "Error", err.Error())
+		return serviceerrors.NewServiceError(messages.DatabaseOperationFailed, "Type", "collection", "ResourceId", id, "Error", err.Error())
 	}
 
 	s.logger.Debug("Deleted collection", "id", id)
@@ -150,7 +158,7 @@ func (s *sqlStorage) DeleteCollection(id string) error {
 			return err
 		}
 		if persistedCollection.Resource.IsSystemResource() {
-			return se.NewServiceError(
+			return serviceerrors.NewServiceError(
 				messages.ReadOnlyCollection,
 				"CollectionID", persistedCollection.Resource.ID,
 			)
@@ -168,7 +176,7 @@ func (s *sqlStorage) PatchCollection(id string, patches *api.Patch) (*api.Collec
 			return err
 		}
 		if persistedCollection.Resource.Owner == "system" {
-			return se.NewServiceError(
+			return serviceerrors.NewServiceError(
 				messages.ReadOnlyCollection,
 				"CollectionID", id,
 			)

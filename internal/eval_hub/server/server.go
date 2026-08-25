@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -9,13 +10,15 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/eval-hub/eval-hub/auth"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/constants"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/evalcards"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/executioncontext"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/handlers"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/httpwrappers"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
-	"github.com/eval-hub/eval-hub/internal/eval_hub/runtimes/k8s"
+	"github.com/eval-hub/eval-hub/internal/platform"
 	"github.com/eval-hub/eval-hub/pkg/mlflowclient"
 	"github.com/go-playground/validator/v10"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -25,15 +28,16 @@ import (
 )
 
 type Server struct {
-	httpServer    *http.Server
-	port          int
-	logger        *slog.Logger
-	serviceConfig *config.Config
-	authConfig    *auth.AuthConfig
-	storage       abstractions.Storage
-	validate      *validator.Validate
-	runtime       abstractions.Runtime
-	mlflowClient  *mlflowclient.Client
+	httpServer      *http.Server
+	port            int
+	logger          *slog.Logger
+	serviceConfig   *config.Config
+	storage         abstractions.Storage
+	validate        *validator.Validate
+	runtime         abstractions.Runtime
+	mlflowClient    *mlflowclient.Client
+	resultsExporter evalcards.ResultsExporter
+	ociCleanup      func()
 }
 
 func (s *Server) isOTELEnabled() bool {
@@ -49,8 +53,10 @@ func (s *Server) isOTELEnabled() bool {
 //   - ExecutionContext is created at the route level before calling handlers
 //   - Routes manually switch on HTTP method in handler functions
 //
-// All routes are wrapped with Prometheus metrics middleware for request duration and
-// status code tracking.
+// Per-route handlers are wrapped with otelhttp when OTEL is enabled; semconv HTTP
+// request count and active-request metrics are recorded by HTTPMetricsMiddleware.
+// Prometheus /metrics uses the OTEL Prometheus reader when otel.enable_metrics and
+// prometheus.enabled are set.
 //
 // Parameters:
 //   - logger: The structured logger for the server
@@ -61,7 +67,6 @@ func (s *Server) isOTELEnabled() bool {
 //   - error: An error if logger or serviceConfig is nil
 func NewServer(logger *slog.Logger,
 	serviceConfig *config.Config,
-	authConfig *auth.AuthConfig,
 	storage abstractions.Storage,
 	validate *validator.Validate,
 	runtime abstractions.Runtime,
@@ -81,15 +86,22 @@ func NewServer(logger *slog.Logger,
 		return nil, fmt.Errorf("validator is required for the server")
 	}
 
+	ociFactory, ociCleanup := newOCIPublisherFactory(logger, serviceConfig)
+	resultsExporter := evalcards.NewManager(logger, evalcards.ManagerConfig{
+		MLFlowClient:        mlflowClient,
+		OCIPublisherFactory: ociFactory,
+	})
+
 	return &Server{
-		port:          serviceConfig.Service.Port,
-		logger:        logger,
-		serviceConfig: serviceConfig,
-		authConfig:    authConfig,
-		storage:       storage,
-		validate:      validate,
-		runtime:       runtime,
-		mlflowClient:  mlflowClient,
+		port:            serviceConfig.Service.Port,
+		logger:          logger,
+		serviceConfig:   serviceConfig,
+		storage:         storage,
+		validate:        validate,
+		runtime:         runtime,
+		mlflowClient:    mlflowClient,
+		resultsExporter: resultsExporter,
+		ociCleanup:      ociCleanup,
 	}, nil
 }
 
@@ -107,7 +119,7 @@ func (s *Server) GetPort() int {
 //   - uri: Request path (from URL.Path or RequestURI)
 //   - user_agent: Client user agent from User-Agent header
 //   - remote_addr: Client IP address
-//   - remote_user: Authenticated user from URL user info or Remote-User header
+//   - remote_user: Authenticated user from X-User header (kube-rbac-proxy), URL user info, or Remote-User header
 //   - referer: HTTP referer header
 //
 // This enables correlating logs across services using the request_id and provides
@@ -120,17 +132,17 @@ func (s *Server) GetPort() int {
 // Returns:
 //   - *slog.Logger: A new logger instance with request-specific fields attached
 func (s *Server) loggerWithRequest(r *http.Request) (string, *slog.Logger) {
-	requestID := r.Header.Get(TRANSACTION_ID_HEADER)
+	requestID := r.Header.Get(TransactionIDHeader)
 	if requestID == "" {
 		requestID = uuid.New().String() // generate a UUID if not present
 	}
 
-	enhancedLogger := s.logger.With(constants.LOG_REQUEST_ID, requestID)
+	enhancedLogger := s.logger.With(constants.LogRequestID, requestID)
 
 	// Extract and add HTTP method and URI if they exist
 	method := r.Method
 	if method != "" {
-		enhancedLogger = enhancedLogger.With(constants.LOG_METHOD, method)
+		enhancedLogger = enhancedLogger.With(constants.LogMethod, method)
 	}
 
 	uri := ""
@@ -144,38 +156,42 @@ func (s *Server) loggerWithRequest(r *http.Request) (string, *slog.Logger) {
 		if r.URL.RawQuery != "" {
 			uri = fmt.Sprintf("%s?%s", uri, r.URL.RawQuery)
 		}
-		enhancedLogger = enhancedLogger.With(constants.LOG_URI, uri)
+		enhancedLogger = enhancedLogger.With(constants.LogURI, uri)
 	}
 
 	// Extract and add HTTP request fields to logger if they exist
 	userAgent := r.Header.Get("User-Agent")
 	if userAgent != "" {
-		enhancedLogger = enhancedLogger.With(constants.LOG_USER_AGENT, userAgent)
+		enhancedLogger = enhancedLogger.With(constants.LogUserAgent, userAgent)
 	}
 
 	remoteAddr := r.RemoteAddr
 	if remoteAddr != "" {
-		enhancedLogger = enhancedLogger.With(constants.LOG_REMOTE_ADR, remoteAddr)
+		enhancedLogger = enhancedLogger.With(constants.LogRemoteAddr, remoteAddr)
 	}
 
-	// Extract remote_user from URL user info or header
-	remoteUser := ""
-	if r.URL != nil && r.URL.User != nil {
+	// Extract remote_user from X-User (kube-rbac-proxy), URL user info, or Remote-User header
+	remoteUser := r.Header.Get(UserHeader)
+	if remoteUser == "" && r.URL != nil && r.URL.User != nil {
 		remoteUser = r.URL.User.Username()
 	}
 	if remoteUser == "" {
 		remoteUser = r.Header.Get("Remote-User")
 	}
 	if remoteUser != "" {
-		enhancedLogger = enhancedLogger.With(constants.LOG_REMOTE_USER, remoteUser)
+		enhancedLogger = enhancedLogger.With(constants.LogRemoteUser, remoteUser)
 	}
 
 	referer := r.Header.Get("Referer")
 	if referer != "" {
-		enhancedLogger = enhancedLogger.With(constants.LOG_REFERER, referer)
+		enhancedLogger = enhancedLogger.With(constants.LogReferer, referer)
 	}
 
 	return requestID, enhancedLogger
+}
+
+func (s *Server) newRequestWrapper(w http.ResponseWriter, r *http.Request) httpwrappers.RequestWrapper {
+	return NewRequestWrapper(w, r, s.serviceConfig.Service.EffectiveMaxRequestBodyBytes())
 }
 
 func (s *Server) handleFunc(router *http.ServeMux, pattern string, handler func(http.ResponseWriter, *http.Request)) {
@@ -196,13 +212,15 @@ func (s *Server) handle(router *http.ServeMux, pattern string, handler http.Hand
 }
 
 func (s *Server) setupHealthRoutes(h *handlers.Handlers, router *http.ServeMux) {
+	// /api/v1/health is unauthenticated (no identity headers) so it can be used for probes.
+	// Build/version metadata is not included; that belongs on a future /api/v1/version API.
 	s.handleFunc(router, "/api/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
 		switch req.Method() {
 		case http.MethodGet:
-			h.HandleHealth(ctx, req, resp, s.serviceConfig.Service.Build, s.serviceConfig.Service.BuildDate)
+			h.HandleHealth(ctx, req, resp)
 		default:
 			resp.ErrorWithMessageCode(ctx.RequestID, messages.MethodNotAllowed, "Method", req.Method(), "Api", req.URI())
 		}
@@ -213,7 +231,10 @@ func (s *Server) setupEvaluationJobsRoutes(h *handlers.Handlers, router *http.Se
 	s.handleFunc(router, "/api/v1/evaluations/jobs", func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
+		if !s.canContinueRequest(ctx, resp) {
+			return
+		}
 		switch r.Method {
 		case http.MethodPost:
 			h.HandleCreateEvaluation(ctx, req, resp)
@@ -225,11 +246,57 @@ func (s *Server) setupEvaluationJobsRoutes(h *handlers.Handlers, router *http.Se
 	})
 }
 
-func (s *Server) setupEvaluationJobEventsRoutes(h *handlers.Handlers, router *http.ServeMux) {
-	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/jobs/{%s}/events", constants.PATH_PARAMETER_JOB_ID), func(w http.ResponseWriter, r *http.Request) {
+func (s *Server) setupEvaluationJobLogsRoutes(h *handlers.Handlers, router *http.ServeMux) {
+	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/jobs/{%s}/benchmarks/{%s}/logs", constants.PathParameterJobID, constants.PathParameterBenchmarkIndex), func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
+		if !s.canContinueRequest(ctx, resp) {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			s.extendWriteDeadlineForLogStream(w)
+			h.HandleGetEvaluationBenchmarkLogs(ctx, req, resp)
+		default:
+			resp.ErrorWithMessageCode(ctx.RequestID, messages.MethodNotAllowed, "Method", req.Method(), "Api", req.URI())
+		}
+	})
+
+	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/jobs/{%s}/logs", constants.PathParameterJobID), func(w http.ResponseWriter, r *http.Request) {
+		ctx := s.newExecutionContext(r)
+		resp := NewRespWrapper(w, ctx)
+		req := s.newRequestWrapper(w, r)
+		if !s.canContinueRequest(ctx, resp) {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			s.extendWriteDeadlineForLogStream(w)
+			h.HandleGetEvaluationJobLogs(ctx, req, resp)
+		default:
+			resp.ErrorWithMessageCode(ctx.RequestID, messages.MethodNotAllowed, "Method", req.Method(), "Api", req.URI())
+		}
+	})
+}
+
+// extendWriteDeadlineForLogStream extends the HTTP write deadline for log
+// streaming routes so the server WriteTimeout does not kill long-running
+// log streams before LogStreamTimeout expires.
+func (s *Server) extendWriteDeadlineForLogStream(w http.ResponseWriter) {
+	timeout := s.serviceConfig.Service.EffectiveLogStreamTimeout()
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(timeout + 30*time.Second))
+}
+
+func (s *Server) setupEvaluationJobEventsRoutes(h *handlers.Handlers, router *http.ServeMux) {
+	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/jobs/{%s}/events", constants.PathParameterJobID), func(w http.ResponseWriter, r *http.Request) {
+		ctx := s.newExecutionContext(r)
+		resp := NewRespWrapper(w, ctx)
+		req := s.newRequestWrapper(w, r)
+		if !s.canContinueRequest(ctx, resp) {
+			return
+		}
 		switch r.Method {
 		case http.MethodPost:
 			h.HandleUpdateEvaluation(ctx, req, resp)
@@ -240,10 +307,13 @@ func (s *Server) setupEvaluationJobEventsRoutes(h *handlers.Handlers, router *ht
 }
 
 func (s *Server) setupEvaluationJobRoutes(h *handlers.Handlers, router *http.ServeMux) {
-	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/jobs/{%s}", constants.PATH_PARAMETER_JOB_ID), func(w http.ResponseWriter, r *http.Request) {
+	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/jobs/{%s}", constants.PathParameterJobID), func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
+		if !s.canContinueRequest(ctx, resp) {
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			h.HandleGetEvaluation(ctx, req, resp)
@@ -259,7 +329,10 @@ func (s *Server) setupCollectionsRoutes(h *handlers.Handlers, router *http.Serve
 	s.handleFunc(router, "/api/v1/evaluations/collections", func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
+		if !s.canContinueRequest(ctx, resp) {
+			return
+		}
 		switch r.Method {
 		case http.MethodPost:
 			h.HandleCreateCollection(ctx, req, resp)
@@ -272,10 +345,13 @@ func (s *Server) setupCollectionsRoutes(h *handlers.Handlers, router *http.Serve
 }
 
 func (s *Server) setupCollectionRoutes(h *handlers.Handlers, router *http.ServeMux) {
-	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/collections/{%s}", constants.PATH_PARAMETER_COLLECTION_ID), func(w http.ResponseWriter, r *http.Request) {
+	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/collections/{%s}", constants.PathParameterCollectionID), func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
+		if !s.canContinueRequest(ctx, resp) {
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			h.HandleGetCollection(ctx, req, resp)
@@ -295,7 +371,10 @@ func (s *Server) setupProvidersRoutes(h *handlers.Handlers, router *http.ServeMu
 	s.handleFunc(router, "/api/v1/evaluations/providers", func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
+		if !s.canContinueRequest(ctx, resp) {
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			h.HandleListProviders(ctx, req, resp)
@@ -308,10 +387,13 @@ func (s *Server) setupProvidersRoutes(h *handlers.Handlers, router *http.ServeMu
 }
 
 func (s *Server) setupProviderRoutes(h *handlers.Handlers, router *http.ServeMux) {
-	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/providers/{%s}", constants.PATH_PARAMETER_PROVIDER_ID), func(w http.ResponseWriter, r *http.Request) {
+	s.handleFunc(router, fmt.Sprintf("/api/v1/evaluations/providers/{%s}", constants.PathParameterProviderID), func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
+		if !s.canContinueRequest(ctx, resp) {
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			h.HandleGetProvider(ctx, req, resp)
@@ -331,7 +413,7 @@ func (s *Server) setupOpenAPIRoutes(h *handlers.Handlers, router *http.ServeMux)
 	s.handleFunc(router, "/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
 		switch r.Method {
 		case http.MethodGet:
 			h.HandleOpenAPI(ctx, req, resp)
@@ -345,7 +427,7 @@ func (s *Server) setupDocsRoutes(h *handlers.Handlers, router *http.ServeMux) {
 	s.handleFunc(router, "/docs", func(w http.ResponseWriter, r *http.Request) {
 		ctx := s.newExecutionContext(r)
 		resp := NewRespWrapper(w, ctx)
-		req := NewRequestWrapper(r)
+		req := s.newRequestWrapper(w, r)
 		switch r.Method {
 		case http.MethodGet:
 			h.HandleDocs(ctx, req, resp)
@@ -356,15 +438,31 @@ func (s *Server) setupDocsRoutes(h *handlers.Handlers, router *http.ServeMux) {
 	})
 }
 
+func (s *Server) canContinueRequest(ctx *executioncontext.ExecutionContext, resp RespWrapper) bool {
+	if !s.serviceConfig.RequiresIdentityHeaders() {
+		return true
+	}
+	if ctx.Tenant == "" {
+		resp.ErrorWithMessageCode(ctx.RequestID, messages.MissingTenantHeader, "Header", TenantHeader)
+		return false
+	}
+	if ctx.User == "" {
+		resp.ErrorWithMessageCode(ctx.RequestID, messages.MissingUserHeader, "Header", UserHeader)
+		return false
+	}
+	return true
+}
+
 func (s *Server) setupRoutes() (http.Handler, error) {
 	router := http.NewServeMux()
-	h := handlers.New(s.storage, s.validate, s.runtime, s.mlflowClient, s.serviceConfig)
+	h := handlers.New(s.storage, s.validate, s.runtime, s.mlflowClient, s.serviceConfig, s.resultsExporter)
 
 	// Health
 	s.setupHealthRoutes(h, router)
 
 	// Evaluation jobs endpoints
 	s.setupEvaluationJobsRoutes(h, router)
+	s.setupEvaluationJobLogsRoutes(h, router)
 	s.setupEvaluationJobEventsRoutes(h, router)
 	s.setupEvaluationJobRoutes(h, router)
 
@@ -381,11 +479,13 @@ func (s *Server) setupRoutes() (http.Handler, error) {
 
 	s.setupDocsRoutes(h, router)
 
-	// Prometheus metrics endpoint
+	// Prometheus metrics endpoint: in cluster mode, /metrics is served by the
+	// dedicated MetricsServer on a separate port. In local mode, also serve it
+	// here for development convenience and FVT compatibility.
 	prometheusEnabled := s.serviceConfig.IsPrometheusEnabled()
-	if prometheusEnabled {
+	if prometheusEnabled && s.serviceConfig.Service.LocalMode {
 		router.Handle("/metrics", promhttp.Handler())
-		s.logger.Info("Registered API", "pattern", "/metrics")
+		s.logger.Info("Registered API (local mode)", "pattern", "/metrics")
 	}
 
 	// Enable CORS in local mode only (for development/testing)
@@ -394,32 +494,8 @@ func (s *Server) setupRoutes() (http.Handler, error) {
 		handler = CorsMiddleware(handler, s.serviceConfig)
 	}
 
-	// Wrap with metrics middleware (outermost for complete observability)
-	handler = Middleware(handler, prometheusEnabled, s.logger)
-	handler, err := s.setupAuth(handler)
-	if err != nil {
-		return nil, err
-	}
-	return handler, nil
-}
+	handler = HTTPMetricsMiddleware(handler, s.serviceConfig.IsOTELMetricsEnabled(), s.logger)
 
-func (s *Server) setupAuth(handler http.Handler) (http.Handler, error) {
-	if s.serviceConfig.IsAuthenticationEnabled() {
-		client, err := k8s.NewKubernetesClient()
-		if err != nil {
-			return nil, fmt.Errorf("failed to create kubernetes client: %w", err)
-		}
-
-		handler, err = WithAuthorization(handler, s.logger, client, s.authConfig)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create authorization handler: %w", err)
-		}
-		handler, err = WithAuthentication(handler, s.logger, client, s.authConfig)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create authentication handler: %w", err)
-		}
-		s.logger.Info("Authentication and authorization setup completed")
-	}
 	return handler, nil
 }
 
@@ -429,6 +505,9 @@ func (s *Server) SetupRoutes() (http.Handler, error) {
 }
 
 func (s *Server) Start() error {
+	if err := s.serviceConfig.Service.ValidateHTTPConfig(); err != nil {
+		return err
+	}
 	if err := s.serviceConfig.Service.ValidateTLSConfig(); err != nil {
 		return err
 	}
@@ -443,21 +522,25 @@ func (s *Server) Start() error {
 	}
 	addr := net.JoinHostPort(host, strconv.Itoa(s.port))
 	s.httpServer = &http.Server{
-		Addr:         addr,
-		Handler:      handler,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:              addr,
+		Handler:           handler,
+		ReadTimeout:       s.serviceConfig.Service.EffectiveReadTimeout(),
+		ReadHeaderTimeout: s.serviceConfig.Service.EffectiveReadHeaderTimeout(),
+		WriteTimeout:      s.serviceConfig.Service.EffectiveWriteTimeout(),
+		IdleTimeout:       s.serviceConfig.Service.EffectiveIdleTimeout(),
+		MaxHeaderBytes:    s.serviceConfig.Service.EffectiveMaxHeaderBytes(),
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			MaxVersion: tls.VersionTLS13,
+		},
 	}
 
-	s.logger.Info("Writing the server ready message", "file", s.serviceConfig.Service.ReadyFile)
-	err = SetReady(s.serviceConfig, s.logger)
-	if err != nil {
-		return err
+	if platform.IsFIPS() && s.httpServer.TLSConfig.InsecureSkipVerify {
+		return fmt.Errorf("FIPS mode enabled, but TLS certificate verification is required")
 	}
 
 	tlsEnabled := s.serviceConfig.Service.TLSEnabled()
-	s.logger.Info("Server starting", "addr", addr, "tls", tlsEnabled)
+	s.logger.Info("API Server starting", "addr", addr, "tls", tlsEnabled)
 
 	if tlsEnabled {
 		err = s.httpServer.ListenAndServeTLS(
@@ -469,14 +552,17 @@ func (s *Server) Start() error {
 	}
 
 	if err == http.ErrServerClosed {
-		s.logger.Info("Server closed gracefully")
+		s.logger.Info("API Server closed gracefully")
 		return &ServerClosedError{}
 	}
 	return err
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.logger.Info("Shutting down server gracefully...")
+	s.logger.Info("Shutting down API server gracefully...")
+	if s.ociCleanup != nil {
+		s.ociCleanup()
+	}
 	return s.httpServer.Shutdown(ctx)
 }
 
@@ -484,7 +570,7 @@ type ServerClosedError struct {
 }
 
 func (e *ServerClosedError) Error() string {
-	return "Server closed"
+	return "API Server closed"
 }
 
 func (e *ServerClosedError) Is(target error) bool {

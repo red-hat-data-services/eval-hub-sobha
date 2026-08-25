@@ -17,8 +17,8 @@ import (
 	"github.com/eval-hub/eval-hub/internal/eval_hub/server"
 	"github.com/eval-hub/eval-hub/internal/eval_runtime_sidecar/config"
 	sidecarServer "github.com/eval-hub/eval-hub/internal/eval_runtime_sidecar/server"
-	"github.com/eval-hub/eval-hub/internal/eval_runtime_sidecar/termination"
 	"github.com/eval-hub/eval-hub/internal/logging"
+	"github.com/eval-hub/eval-hub/internal/otel"
 )
 
 var (
@@ -51,6 +51,18 @@ func main() {
 	if err != nil {
 		startUpFailed(terminationFilePath(), err, "Failed to load sidecar config", logger)
 	}
+	if svcConfig.Sidecar == nil {
+		startUpFailed(terminationFilePath(), fmt.Errorf("sidecar section missing from config"), "Invalid sidecar config", logger)
+	}
+
+	var otelShutdown func(context.Context) error
+	if svcConfig.IsOTELEnabled() {
+		shutdown, err := otel.SetupOTEL(context.Background(), svcConfig.OTEL, logger, false)
+		if err != nil {
+			startUpFailed(terminationFilePath(), err, "Failed to setup OTEL", logger)
+		}
+		otelShutdown = shutdown
+	}
 
 	srv, err := sidecarServer.NewSidecarServer(logger, svcConfig)
 	if err != nil {
@@ -61,13 +73,15 @@ func main() {
 	if svcConfig.Service != nil {
 		version, build, buildDate = svcConfig.Service.Version, svcConfig.Service.Build, svcConfig.Service.BuildDate
 	}
-	logger.Info("Server starting",
+	logger.Info("Sidecar server starting",
 		"server_port", srv.GetPort(),
 		"sidecar_config", cfgPath,
 		"version", version,
 		"build", build,
 		"build_date", buildDate,
+		"local_mode", svcConfig.Sidecar.LocalMode,
 		"mlflow_tracking", svcConfig.MLFlow != nil && svcConfig.MLFlow.TrackingURI != "",
+		"otel", svcConfig.IsOTELEnabled(),
 	)
 
 	// Start server in a goroutine
@@ -75,30 +89,18 @@ func main() {
 		if err := srv.Start(); err != nil {
 			// we do this as no point trying to continue
 			if errors.Is(err, &sidecarServer.ServerClosedError{}) {
-				logger.Info("Server closed gracefully")
+				logger.Info("Sidecar server closed gracefully")
 				return
 			}
-			startUpFailed(terminationFilePath(), err, "Server failed to start", logger)
+			startUpFailed(terminationFilePath(), err, "Sidecar server failed to start", logger)
 		}
 	}()
 
-	watchCtx, watchCancel := context.WithCancel(context.Background())
-	defer watchCancel()
-	adapterTerminated := termination.WatchDefaultAdapterTermination(watchCtx, logger)
-
-	// Wait for interrupt signal or adapter-created termination file (shared emptyDir) to shut down gracefully
+	// Wait for interrupt signal to shut down gracefully
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	select {
-	case sig := <-quit:
-		logger.Info("Received shutdown signal", "signal", sig.String())
-	case <-adapterTerminated:
-		logger.Info("Shutting down after adapter termination signal",
-			"watch_dir", termination.AdapterTerminationWatchDir,
-			"file", termination.AdapterTerminationSignalFile,
-		)
-	}
-	watchCancel()
+	sig := <-quit
+	logger.Info("Received shutdown signal", "signal", sig.String())
 
 	// Create a context with timeout for graceful shutdown
 	waitForShutdown := 30 * time.Second
@@ -106,13 +108,19 @@ func main() {
 	defer cancel()
 
 	// shutdown the logger
-	logger.Info("Shutting down server...")
+	logger.Info("Shutting down sidecar server...")
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Error("Server forced to shutdown", "error", err.Error(), "timeout", waitForShutdown)
+		logger.Error("Sidecar server forced to shutdown", "error", err.Error(), "timeout", waitForShutdown)
 		_ = logShutdown() // ignore the error
 	} else {
-		logger.Info("Server shutdown gracefully")
+		logger.Info("Sidecar server shutdown gracefully")
 		_ = logShutdown() // ignore the error
+	}
+
+	if otelShutdown != nil {
+		if err := otelShutdown(shutdownCtx); err != nil {
+			logger.Error("Failed to shutdown OTEL", "error", err.Error())
+		}
 	}
 }
 

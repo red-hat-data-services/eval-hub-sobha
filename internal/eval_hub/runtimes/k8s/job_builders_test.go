@@ -2,13 +2,92 @@ package k8s
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/runtimes/shared"
 	"github.com/eval-hub/eval-hub/pkg/api"
+	corev1 "k8s.io/api/core/v1"
 )
+
+func TestBuildJobUsesJobConfigSidecarPort(t *testing.T) {
+	sc := &config.SidecarConfig{BaseURL: "http://localhost:9090"}
+	if err := sc.ResolvePort(); err != nil {
+		t.Fatalf("ResolvePort: %v", err)
+	}
+	cfg := &jobConfig{
+		jobID:          "job-port",
+		resourceGUID:   "guid-port",
+		benchmarkIndex: 0,
+		namespace:      "default",
+		providerID:     "provider-1",
+		benchmarkID:    "bench-1",
+		adapterImage:   "adapter:latest",
+		sidecarConfig:  sc,
+	}
+
+	job, err := buildJob(cfg, nil)
+	if err != nil {
+		t.Fatalf("buildJob: %v", err)
+	}
+	sidecar := findContainer(job.Spec.Template.Spec.InitContainers, sidecarContainerName)
+	if sidecar == nil {
+		t.Fatal("sidecar init container not found")
+	}
+	if sidecar.StartupProbe == nil || sidecar.StartupProbe.HTTPGet == nil {
+		t.Fatal("expected startup probe with HTTPGet")
+	}
+	if got := sidecar.StartupProbe.HTTPGet.Port.IntValue(); got != 9090 {
+		t.Fatalf("startup probe port = %d, want 9090", got)
+	}
+}
+
+func TestBuildJobRejectsOutOfRangeSidecarPort(t *testing.T) {
+	for _, port := range []int32{-1, 65536} {
+		cfg := &jobConfig{
+			jobID:        "job-port-bad",
+			resourceGUID: "guid-port-bad",
+			namespace:    "default",
+			providerID:   "provider-1",
+			benchmarkID:  "bench-1",
+			adapterImage: "adapter:latest",
+			sidecarConfig: &config.SidecarConfig{
+				Port: port,
+			},
+		}
+		_, err := buildJob(cfg, nil)
+		if err == nil {
+			t.Fatalf("expected error for sidecar port %d", port)
+		}
+	}
+}
+
+func findContainer(containers []corev1.Container, name string) *corev1.Container {
+	for i := range containers {
+		if containers[i].Name == name {
+			return &containers[i]
+		}
+	}
+	return nil
+}
+
+func findVolume(volumes []corev1.Volume, name string) *corev1.Volume {
+	for i := range volumes {
+		if volumes[i].Name == name {
+			return &volumes[i]
+		}
+	}
+	return nil
+}
+
+func findVolumeMount(mounts []corev1.VolumeMount, name string) *corev1.VolumeMount {
+	for i := range mounts {
+		if mounts[i].Name == name {
+			return &mounts[i]
+		}
+	}
+	return nil
+}
 
 func TestBuildConfigMap(t *testing.T) {
 
@@ -63,7 +142,6 @@ func TestBuildConfigMapSidecarConfigJSONContent(t *testing.T) {
 		jobSpec:        shared.JobSpec{},
 		resourceGUID:   "guid-123",
 		sidecarConfig: &config.SidecarConfig{
-			Port:    8081,
 			BaseURL: "http://localhost:8081",
 		},
 	}
@@ -75,48 +153,30 @@ func TestBuildConfigMapSidecarConfigJSONContent(t *testing.T) {
 	if err := json.Unmarshal([]byte(cm.Data[sidecarConfigFileName]), &m); err != nil {
 		t.Fatal(err)
 	}
-	if m["port"].(float64) != 8081 {
-		t.Fatalf("port: %v", m["port"])
+	if m["base_url"] != "http://localhost:8081" {
+		t.Fatalf("base_url: %v", m["base_url"])
+	}
+	if _, ok := m["port"]; ok {
+		t.Fatalf("sidecar_config.json should not contain 'port', got %v", m["port"])
 	}
 }
 
-func TestBuildK8sNameSanitizes(t *testing.T) {
-	name := buildK8sName("Job-123", "Guid-ABC", "")
-	if !strings.HasPrefix(name, "job-123-") {
-		t.Fatalf("expected sanitized name to start with %q, got %q", "job-123-", name)
+func TestBuildJobHasEvaluationPhasePendingLabel(t *testing.T) {
+	cfg := &jobConfig{
+		jobID:          "job-123",
+		resourceGUID:   "guid-123",
+		benchmarkIndex: 0,
+		namespace:      "default",
+		providerID:     "provider-1",
+		benchmarkID:    "bench-1",
+		adapterImage:   "adapter:latest",
 	}
-}
-
-func TestBuildK8sNameDiffersAcrossGUIDs(t *testing.T) {
-	jobID := "job-123"
-	name1 := buildK8sName(jobID, "guid-1", "")
-	name2 := buildK8sName(jobID, "guid-2", "")
-	if name1 == name2 {
-		t.Fatalf("expected different names for different GUIDs, got %q", name1)
+	job, err := buildJob(cfg, nil)
+	if err != nil {
+		t.Fatalf("buildJob: %v", err)
 	}
-}
-
-func TestJobLabelsSanitizeBenchmarkID(t *testing.T) {
-	labels := jobLabels("job-123", "lighteval", "arc:easy", 0, "", "")
-	if labels[labelBenchmarkIDKey] != "arc-easy" {
-		t.Fatalf("expected benchmark label to be sanitized, got %q", labels[labelBenchmarkIDKey])
-	}
-	if labels[labelBenchmarkIndexKey] != "0" {
-		t.Fatalf("expected benchmark_index label %q, got %q", "0", labels[labelBenchmarkIndexKey])
-	}
-}
-
-func TestJobLabelsEvalHubInstance(t *testing.T) {
-	labels := jobLabels("j", "p", "b", 0, "my-evalhub", "prod-ns")
-	if labels[labelEvalHubInstanceNameKey] != "my-evalhub" {
-		t.Fatalf("instance-name: got %q", labels[labelEvalHubInstanceNameKey])
-	}
-	if labels[labelEvalHubInstanceNamespaceKey] != "prod-ns" {
-		t.Fatalf("instance-namespace: got %q", labels[labelEvalHubInstanceNamespaceKey])
-	}
-	empty := jobLabels("j", "p", "b", 0, "", "")
-	if _, ok := empty[labelEvalHubInstanceNameKey]; ok {
-		t.Fatal("expected no instance labels when name/namespace empty")
+	if got := job.Labels[labelEvaluationPhaseKey]; got != EvaluationPhasePending {
+		t.Fatalf("expected Job label %q=%q, got %q", labelEvaluationPhaseKey, EvaluationPhasePending, got)
 	}
 }
 
@@ -130,129 +190,9 @@ func TestBuildJobRequiresAdapterImage(t *testing.T) {
 		benchmarkID:    "bench-1",
 	}
 
-	_, err := buildJob(cfg)
+	_, err := buildJob(cfg, nil)
 	if err == nil {
 		t.Fatalf("expected error for missing adapter image")
-	}
-}
-
-func TestBuildJobAdapterEvalHubModeEnv(t *testing.T) {
-	t.Run("k8s when not local mode", func(t *testing.T) {
-		cfg := &jobConfig{
-			jobID:          "job-mode",
-			resourceGUID:   "guid-mode",
-			benchmarkIndex: 0,
-			namespace:      "default",
-			providerID:     "provider-1",
-			benchmarkID:    "bench-1",
-			adapterImage:   "adapter:latest",
-			defaultEnv:     []api.EnvVar{},
-			localMode:      false,
-		}
-		job, err := buildJob(cfg)
-		if err != nil {
-			t.Fatalf("buildJob: %v", err)
-		}
-		adapter := job.Spec.Template.Spec.Containers[0]
-		var got string
-		var found bool
-		for _, e := range adapter.Env {
-			if e.Name == envEvalHubModeName {
-				found = true
-				got = e.Value
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("adapter missing env %q", envEvalHubModeName)
-		}
-		if got != "k8s" {
-			t.Fatalf("EVALHUB_MODE = %q, want k8s", got)
-		}
-	})
-	t.Run("local when local mode", func(t *testing.T) {
-		cfg := &jobConfig{
-			jobID:          "job-mode-local",
-			resourceGUID:   "guid-mode-l",
-			benchmarkIndex: 0,
-			namespace:      "default",
-			providerID:     "provider-1",
-			benchmarkID:    "bench-1",
-			adapterImage:   "adapter:latest",
-			defaultEnv:     []api.EnvVar{},
-			localMode:      true,
-		}
-		job, err := buildJob(cfg)
-		if err != nil {
-			t.Fatalf("buildJob: %v", err)
-		}
-		if len(job.Spec.Template.Spec.Containers) != 1 {
-			t.Fatalf("expected single adapter container in local mode, got %d", len(job.Spec.Template.Spec.Containers))
-		}
-		adapter := job.Spec.Template.Spec.Containers[0]
-		var got string
-		var found bool
-		for _, e := range adapter.Env {
-			if e.Name == envEvalHubModeName {
-				found = true
-				got = e.Value
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("adapter missing env %q", envEvalHubModeName)
-		}
-		if got != "local" {
-			t.Fatalf("EVALHUB_MODE = %q, want local", got)
-		}
-	})
-}
-
-func TestBuildJobSecurityContext(t *testing.T) {
-	cfg := &jobConfig{
-		jobID:          "job-123",
-		resourceGUID:   "guid-123",
-		benchmarkIndex: 0,
-		namespace:      "default",
-		providerID:     "provider-1",
-		benchmarkID:    "bench-1",
-		adapterImage:   "adapter:latest",
-		defaultEnv:     []api.EnvVar{},
-	}
-
-	job, err := buildJob(cfg)
-	if err != nil {
-		t.Fatalf("buildJob returned error: %v", err)
-	}
-	if len(job.Spec.Template.Spec.Containers) == 0 {
-		t.Fatalf("expected at least one container in pod spec")
-	}
-	container := job.Spec.Template.Spec.Containers[0]
-	if container.SecurityContext == nil || container.SecurityContext.AllowPrivilegeEscalation == nil {
-		t.Fatalf("expected security context with allowPrivilegeEscalation")
-	}
-	if *container.SecurityContext.AllowPrivilegeEscalation {
-		t.Fatalf("expected allowPrivilegeEscalation to be false")
-	}
-	if container.SecurityContext.RunAsNonRoot == nil || !*container.SecurityContext.RunAsNonRoot {
-		t.Fatalf("expected runAsNonRoot to be true")
-	}
-	// RunAsUser and RunAsGroup are intentionally not set to allow OpenShift SCC to assign them
-	// from the allowed range based on the namespace's security constraints
-	if container.SecurityContext.RunAsUser != nil {
-		t.Fatalf("expected runAsUser to be nil (let OpenShift SCC assign it)")
-	}
-	if container.SecurityContext.RunAsGroup != nil {
-		t.Fatalf("expected runAsGroup to be nil (let OpenShift SCC assign it)")
-	}
-	if container.SecurityContext.Capabilities == nil || len(container.SecurityContext.Capabilities.Drop) == 0 {
-		t.Fatalf("expected dropped capabilities")
-	}
-	if container.SecurityContext.Capabilities.Drop[0] != "ALL" {
-		t.Fatalf("expected ALL capability drop")
-	}
-	if container.SecurityContext.SeccompProfile == nil || container.SecurityContext.SeccompProfile.Type == "" {
-		t.Fatalf("expected seccomp profile to be set")
 	}
 }
 
@@ -268,7 +208,7 @@ func TestBuildJobAnnotations(t *testing.T) {
 		defaultEnv:     []api.EnvVar{},
 	}
 
-	job, err := buildJob(cfg)
+	job, err := buildJob(cfg, nil)
 	if err != nil {
 		t.Fatalf("buildJob returned error: %v", err)
 	}
@@ -292,414 +232,5 @@ func TestBuildJobAnnotations(t *testing.T) {
 	}
 	if podAnnotations[annotationBenchmarkIDKey] != cfg.benchmarkID {
 		t.Fatalf("expected pod benchmark_id annotation %q, got %q", cfg.benchmarkID, podAnnotations[annotationBenchmarkIDKey])
-	}
-}
-
-func TestBuildJobWithOCICredentials(t *testing.T) {
-	cfg := &jobConfig{
-		jobID:                "job-oci",
-		benchmarkIndex:       0,
-		resourceGUID:         "guid-oci",
-		namespace:            "default",
-		providerID:           "provider-1",
-		benchmarkID:          "bench-1",
-		adapterImage:         "adapter:latest",
-		defaultEnv:           []api.EnvVar{},
-		ociCredentialsSecret: "my-pull-secret",
-	}
-
-	job, err := buildJob(cfg)
-	if err != nil {
-		t.Fatalf("buildJob returned error: %v", err)
-	}
-
-	// Check volume exists with correct secret name
-	var foundVolume bool
-	for _, v := range job.Spec.Template.Spec.Volumes {
-		if v.Name == ociCredentialsVolumeName {
-			foundVolume = true
-			if v.VolumeSource.Secret == nil {
-				t.Fatalf("expected secret volume source for %s", ociCredentialsVolumeName)
-			}
-			if v.VolumeSource.Secret.SecretName != "my-pull-secret" {
-				t.Fatalf("expected secret name %q, got %q", "my-pull-secret", v.VolumeSource.Secret.SecretName)
-			}
-		}
-	}
-	if !foundVolume {
-		t.Fatalf("expected volume %s to be present", ociCredentialsVolumeName)
-	}
-
-	// Check volume mount exists with correct path and subPath
-	container := job.Spec.Template.Spec.Containers[0]
-	var foundMount bool
-	for _, m := range container.VolumeMounts {
-		if m.Name == ociCredentialsVolumeName {
-			foundMount = true
-			if m.MountPath != ociCredentialsMountPath {
-				t.Fatalf("expected mount path %q, got %q", ociCredentialsMountPath, m.MountPath)
-			}
-			if m.SubPath != ociCredentialsSubPath {
-				t.Fatalf("expected sub path %q, got %q", ociCredentialsSubPath, m.SubPath)
-			}
-			if !m.ReadOnly {
-				t.Fatalf("expected mount to be read-only")
-			}
-		}
-	}
-	if !foundMount {
-		t.Fatalf("expected volume mount %s to be present", ociCredentialsVolumeName)
-	}
-
-	// Check env var exists
-	var foundEnv bool
-	for _, e := range container.Env {
-		if e.Name == envOCIAuthConfigPathName {
-			foundEnv = true
-			if e.Value != ociCredentialsMountPath {
-				t.Fatalf("expected env value %q, got %q", ociCredentialsMountPath, e.Value)
-			}
-		}
-	}
-	if !foundEnv {
-		t.Fatalf("expected env var %s to be present", envOCIAuthConfigPathName)
-	}
-}
-
-func TestBuildJobTerminationFileVolume(t *testing.T) {
-	cfg := &jobConfig{
-		jobID:          "job-term-vol",
-		resourceGUID:   "guid-tv",
-		benchmarkIndex: 0,
-		namespace:      "default",
-		providerID:     "provider-1",
-		benchmarkID:    "bench-1",
-		adapterImage:   "adapter:latest",
-		defaultEnv:     []api.EnvVar{},
-	}
-	job, err := buildJob(cfg)
-	if err != nil {
-		t.Fatalf("buildJob: %v", err)
-	}
-	var foundVol bool
-	for _, v := range job.Spec.Template.Spec.Volumes {
-		if v.Name == terminationFileVolumeName {
-			foundVol = true
-			if v.EmptyDir == nil {
-				t.Fatalf("expected EmptyDir for %s", terminationFileVolumeName)
-			}
-		}
-	}
-	if !foundVol {
-		t.Fatalf("expected volume %q", terminationFileVolumeName)
-	}
-	if len(job.Spec.Template.Spec.Containers) < 2 {
-		t.Fatal("expected adapter and sidecar")
-	}
-	adapter := job.Spec.Template.Spec.Containers[0]
-	var adapterMount bool
-	for _, m := range adapter.VolumeMounts {
-		if m.Name == terminationFileVolumeName && m.MountPath == adapterTerminationSharedMountPath {
-			adapterMount = true
-			break
-		}
-	}
-	if !adapterMount {
-		t.Fatalf("adapter should mount %q at %q", terminationFileVolumeName, adapterTerminationSharedMountPath)
-	}
-	sidecar := job.Spec.Template.Spec.Containers[1]
-	var sidecarMount bool
-	for _, m := range sidecar.VolumeMounts {
-		if m.Name == terminationFileVolumeName && m.MountPath == adapterTerminationSharedMountPath {
-			sidecarMount = true
-			break
-		}
-	}
-	if !sidecarMount {
-		t.Fatalf("sidecar should mount %q at %q", terminationFileVolumeName, adapterTerminationSharedMountPath)
-	}
-}
-
-func TestBuildJobSidecarDoesNotUseEvalhubConfigVolume(t *testing.T) {
-	cfg := &jobConfig{
-		jobID:          "job-sidecar-vol",
-		resourceGUID:   "guid-sc",
-		benchmarkIndex: 0,
-		namespace:      "default",
-		providerID:     "provider-1",
-		benchmarkID:    "bench-1",
-		adapterImage:   "adapter:latest",
-		defaultEnv:     []api.EnvVar{},
-	}
-	job, err := buildJob(cfg)
-	if err != nil {
-		t.Fatalf("buildJob: %v", err)
-	}
-	for _, v := range job.Spec.Template.Spec.Volumes {
-		if v.ConfigMap != nil && v.ConfigMap.Name == "evalhub-config" {
-			t.Fatalf("job pod must not reference evalhub-config ConfigMap volume, got volume %q", v.Name)
-		}
-	}
-	if len(job.Spec.Template.Spec.Containers) < 2 {
-		t.Fatal("expected sidecar container")
-	}
-	sidecar := job.Spec.Template.Spec.Containers[1]
-	for _, m := range sidecar.VolumeMounts {
-		if m.MountPath == "/etc/evalhub/config" {
-			t.Fatalf("sidecar must not mount evalhub-config at /etc/evalhub/config")
-		}
-	}
-	if len(sidecar.Env) > 0 {
-		t.Fatalf("sidecar should have no env vars, got %d", len(sidecar.Env))
-	}
-}
-
-func TestBuildJobWithoutOCICredentials(t *testing.T) {
-	cfg := &jobConfig{
-		jobID:          "job-no-oci",
-		resourceGUID:   "guid-no-oci",
-		benchmarkIndex: 0,
-		namespace:      "default",
-		providerID:     "provider-1",
-		benchmarkID:    "bench-1",
-		adapterImage:   "adapter:latest",
-		defaultEnv:     []api.EnvVar{},
-	}
-
-	job, err := buildJob(cfg)
-	if err != nil {
-		t.Fatalf("buildJob returned error: %v", err)
-	}
-
-	for _, v := range job.Spec.Template.Spec.Volumes {
-		if v.Name == ociCredentialsVolumeName {
-			t.Fatalf("expected no %s volume when ociCredentialsSecret is empty", ociCredentialsVolumeName)
-		}
-	}
-	container := job.Spec.Template.Spec.Containers[0]
-	for _, e := range container.Env {
-		if e.Name == envOCIAuthConfigPathName {
-			t.Fatalf("expected no %s env var when ociCredentialsSecret is empty", envOCIAuthConfigPathName)
-		}
-	}
-}
-
-func TestBuildJobWithS3TestData(t *testing.T) {
-	cfg := &jobConfig{
-		jobID:             "job-s3",
-		resourceGUID:      "guid-s3",
-		benchmarkIndex:    0,
-		namespace:         "default",
-		providerID:        "provider-1",
-		benchmarkID:       "bench-1",
-		adapterImage:      "adapter:latest",
-		defaultEnv:        []api.EnvVar{},
-		testDataInitImage: "quay.io/evalhub/evalhub:test",
-		testDataS3: s3TestDataConfig{
-			bucket:    "bucket-1",
-			key:       "/a/b",
-			secretRef: "s3-secret",
-		},
-	}
-
-	job, err := buildJob(cfg)
-	if err != nil {
-		t.Fatalf("buildJob returned error: %v", err)
-	}
-
-	if len(job.Spec.Template.Spec.InitContainers) != 1 {
-		t.Fatalf("expected 1 init container, got %d", len(job.Spec.Template.Spec.InitContainers))
-	}
-	initContainer := job.Spec.Template.Spec.InitContainers[0]
-	if initContainer.Name != initContainerName {
-		t.Fatalf("expected init container name %q, got %q", initContainerName, initContainer.Name)
-	}
-	if initContainer.Image != "quay.io/evalhub/evalhub:test" {
-		t.Fatalf("expected init container image %q, got %q", "quay.io/evalhub/evalhub:test", initContainer.Image)
-	}
-	if len(initContainer.Command) != 1 || initContainer.Command[0] != defaultTestDataInitCmd {
-		t.Fatalf("expected init container command %q, got %v", defaultTestDataInitCmd, initContainer.Command)
-	}
-
-	var foundBucketEnv, foundKeyEnv bool
-	for _, env := range initContainer.Env {
-		if env.Name == envTestDataS3BucketName {
-			foundBucketEnv = true
-			if env.Value != "bucket-1" {
-				t.Fatalf("expected bucket env %q, got %q", "bucket-1", env.Value)
-			}
-		}
-		if env.Name == envTestDataS3KeyName {
-			foundKeyEnv = true
-			if env.Value != "a/b" {
-				t.Fatalf("expected key env %q, got %q", "a/b", env.Value)
-			}
-		}
-	}
-	if !foundBucketEnv || !foundKeyEnv {
-		t.Fatalf("expected bucket/key env vars on init container")
-	}
-
-	var foundTestDataVolume, foundSecretVolume bool
-	for _, v := range job.Spec.Template.Spec.Volumes {
-		if v.Name == testDataVolumeName {
-			foundTestDataVolume = true
-		}
-		if v.Name == testDataSecretVolumeName {
-			foundSecretVolume = true
-			if v.VolumeSource.Secret == nil || v.VolumeSource.Secret.SecretName != "s3-secret" {
-				t.Fatalf("expected secret volume %q with secret %q", testDataSecretVolumeName, "s3-secret")
-			}
-		}
-	}
-	if !foundTestDataVolume || !foundSecretVolume {
-		t.Fatalf("expected test data and secret volumes to be present")
-	}
-
-	var foundTestDataMount bool
-	for _, m := range job.Spec.Template.Spec.Containers[0].VolumeMounts {
-		if m.Name == testDataVolumeName && m.MountPath == testDataMountPath {
-			foundTestDataMount = true
-		}
-	}
-	if !foundTestDataMount {
-		t.Fatalf("expected adapter to mount %s", testDataMountPath)
-	}
-}
-
-func TestBuildJobWithS3TestDataSkipsEmptyNormalizedKey(t *testing.T) {
-	cfg := &jobConfig{
-		jobID:          "job-s3-empty",
-		resourceGUID:   "guid-s3-empty",
-		benchmarkIndex: 0,
-		namespace:      "default",
-		providerID:     "provider-1",
-		benchmarkID:    "bench-1",
-		adapterImage:   "adapter:latest",
-		defaultEnv:     []api.EnvVar{},
-		testDataS3: s3TestDataConfig{
-			bucket:    "bucket-1",
-			key:       "/",
-			secretRef: "s3-secret",
-		},
-	}
-
-	job, err := buildJob(cfg)
-	if err != nil {
-		t.Fatalf("buildJob returned error: %v", err)
-	}
-
-	if len(job.Spec.Template.Spec.InitContainers) != 0 {
-		t.Fatalf("expected no init containers when normalized key is empty")
-	}
-	for _, v := range job.Spec.Template.Spec.Volumes {
-		if v.Name == testDataVolumeName || v.Name == testDataSecretVolumeName {
-			t.Fatalf("expected no test data volumes when normalized key is empty")
-		}
-	}
-}
-
-func TestBuildJobWithModelAuthSecret(t *testing.T) {
-	cfg := &jobConfig{
-		jobID:              "job-auth",
-		benchmarkIndex:     0,
-		resourceGUID:       "guid-auth",
-		namespace:          "default",
-		providerID:         "provider-1",
-		benchmarkID:        "bench-1",
-		adapterImage:       "adapter:latest",
-		defaultEnv:         []api.EnvVar{},
-		modelAuthSecretRef: "model-auth-secret",
-	}
-
-	job, err := buildJob(cfg)
-	if err != nil {
-		t.Fatalf("buildJob returned error: %v", err)
-	}
-
-	var foundVolume bool
-	for _, v := range job.Spec.Template.Spec.Volumes {
-		if v.Name == modelAuthVolumeName {
-			foundVolume = true
-			if v.VolumeSource.Secret == nil {
-				t.Fatalf("expected secret volume source for %s", modelAuthVolumeName)
-			}
-			if v.VolumeSource.Secret.SecretName != "model-auth-secret" {
-				t.Fatalf("expected secret name %q, got %q", "model-auth-secret", v.VolumeSource.Secret.SecretName)
-			}
-		}
-	}
-	if !foundVolume {
-		t.Fatalf("expected volume %s to be present", modelAuthVolumeName)
-	}
-
-	container := job.Spec.Template.Spec.Containers[0]
-	var foundMount bool
-	for _, m := range container.VolumeMounts {
-		if m.Name == modelAuthVolumeName {
-			foundMount = true
-			if m.MountPath != modelAuthMountPath {
-				t.Fatalf("expected mount path %q, got %q", modelAuthMountPath, m.MountPath)
-			}
-			if !m.ReadOnly {
-				t.Fatalf("expected mount to be read-only")
-			}
-		}
-	}
-	if !foundMount {
-		t.Fatalf("expected volume mount %s to be present", modelAuthVolumeName)
-	}
-
-	for _, e := range container.Env {
-		if e.Name == "MODEL_AUTH_API_KEY_PATH" || e.Name == "MODEL_AUTH_CA_CERT_PATH" {
-			t.Fatalf("expected no model auth env vars, found %s", e.Name)
-		}
-	}
-}
-
-func TestBuildJobWithoutModelAuthSecret(t *testing.T) {
-	cfg := &jobConfig{
-		jobID:          "job-no-auth",
-		resourceGUID:   "guid-no-auth",
-		benchmarkIndex: 0,
-		namespace:      "default",
-		providerID:     "provider-1",
-		benchmarkID:    "bench-1",
-		adapterImage:   "adapter:latest",
-		defaultEnv:     []api.EnvVar{},
-	}
-
-	job, err := buildJob(cfg)
-	if err != nil {
-		t.Fatalf("buildJob returned error: %v", err)
-	}
-
-	for _, v := range job.Spec.Template.Spec.Volumes {
-		if v.Name == modelAuthVolumeName {
-			t.Fatalf("expected no %s volume when modelAuthSecretRef is empty", modelAuthVolumeName)
-		}
-	}
-	container := job.Spec.Template.Spec.Containers[0]
-	for _, e := range container.Env {
-		if e.Name == "MODEL_AUTH_API_KEY_PATH" || e.Name == "MODEL_AUTH_CA_CERT_PATH" {
-			t.Fatalf("expected no model auth env vars, found %s", e.Name)
-		}
-	}
-}
-
-func TestContainerCommandList(t *testing.T) {
-	command := buildContainerCommand([]string{"/bin/sh", "-c", "echo hello"})
-	if len(command) != 3 {
-		t.Fatalf("expected 3 command parts, got %d", len(command))
-	}
-	if command[0] != "/bin/sh" || command[1] != "-c" || command[2] != "echo hello" {
-		t.Fatalf("unexpected command parts: %v", command)
-	}
-}
-
-func TestContainerCommandTrimsEmptyItems(t *testing.T) {
-	command := buildContainerCommand([]string{"  entrypoint ", "", " "})
-	if len(command) != 1 || command[0] != "entrypoint" {
-		t.Fatalf("unexpected command: %v", command)
 	}
 }

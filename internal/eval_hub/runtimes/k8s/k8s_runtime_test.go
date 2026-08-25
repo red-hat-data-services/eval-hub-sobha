@@ -54,7 +54,7 @@ func TestRunEvaluationJobCreatesResources(t *testing.T) {
 		t.Skip("set K8S_INTEGRATION_TEST=1 to run against a real cluster")
 	}
 	const apiTimeout = 15 * time.Second
-	t.Setenv("SERVICE_URL", "http://eval-hub")
+
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	helper, err := NewKubernetesHelper()
 	if err != nil {
@@ -93,11 +93,11 @@ func TestRunEvaluationJobCreatesResources(t *testing.T) {
 			Resource: api.Resource{ID: jobID},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref:        api.Ref{ID: benchmarkID},
 					ProviderID: "lm_evaluation_harness",
@@ -122,7 +122,7 @@ func TestRunEvaluationJobCreatesResources(t *testing.T) {
 
 	storage := &fakeStorage{providerConfigs: providers}
 
-	benchmarks, err := handlers.ResolveBenchmarks(evaluation, nil)
+	benchmarks, err := handlers.GetJobBenchmarks(evaluation, nil)
 	if err != nil {
 		t.Fatalf("RunEvaluationJob failed to resolve benchmarks: %v", err)
 	}
@@ -188,7 +188,6 @@ func TestCreateBenchmarkResourcesDuplicateBenchmarkIDDoesNotCollide(t *testing.T
 	if os.Getenv("K8S_INTEGRATION_TEST") != "1" {
 		t.Skip("set K8S_INTEGRATION_TEST=1 to run against a real cluster")
 	}
-	t.Setenv("SERVICE_URL", "http://eval-hub")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	helper, err := NewKubernetesHelper()
 	if err != nil {
@@ -228,11 +227,11 @@ func TestCreateBenchmarkResourcesDuplicateBenchmarkIDDoesNotCollide(t *testing.T
 			Resource: api.Resource{ID: uuid.NewString()},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref:        api.Ref{ID: "arc_easy"},
 					ProviderID: "lm_evaluation_harness",
@@ -273,7 +272,7 @@ func TestCreateBenchmarkResourcesSetsAnnotationsIntegration(t *testing.T) {
 	if os.Getenv("K8S_INTEGRATION_TEST") != "1" {
 		t.Skip("set K8S_INTEGRATION_TEST=1 to run against a real cluster")
 	}
-	t.Setenv("SERVICE_URL", "http://eval-hub")
+
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	helper, err := NewKubernetesHelper()
 	if err != nil {
@@ -303,11 +302,11 @@ func TestCreateBenchmarkResourcesSetsAnnotationsIntegration(t *testing.T) {
 			Resource: api.Resource{ID: uuid.NewString()},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref:        api.Ref{ID: "arc_easy"},
 					ProviderID: "lm_evaluation_harness",
@@ -369,7 +368,7 @@ func TestCreateBenchmarkResourcesAddsModelAuthVolumeAndEnvIntegration(t *testing
 	if os.Getenv("K8S_INTEGRATION_TEST") != "1" {
 		t.Skip("set K8S_INTEGRATION_TEST=1 to run against a real cluster")
 	}
-	t.Setenv("SERVICE_URL", "http://eval-hub")
+
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	helper, err := NewKubernetesHelper()
 	if err != nil {
@@ -399,12 +398,12 @@ func TestCreateBenchmarkResourcesAddsModelAuthVolumeAndEnvIntegration(t *testing
 			Resource: api.Resource{ID: uuid.NewString()},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 				Auth: &api.ModelAuth{SecretRef: "model-auth-secret"},
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref:        api.Ref{ID: "arc_easy"},
 					ProviderID: "lm_evaluation_harness",
@@ -436,7 +435,7 @@ func TestCreateBenchmarkResourcesAddsModelAuthVolumeAndEnvIntegration(t *testing
 	for _, volume := range job.Spec.Template.Spec.Volumes {
 		if volume.Name == modelAuthVolumeName {
 			foundVolume = true
-			if volume.VolumeSource.Secret == nil || volume.VolumeSource.Secret.SecretName != "model-auth-secret" {
+			if volume.Secret == nil || volume.Secret.SecretName != "model-auth-secret" {
 				t.Fatalf("expected model auth secret volume to reference %q", "model-auth-secret")
 			}
 		}
@@ -464,7 +463,7 @@ func TestCreateBenchmarkResourcesAddsInitContainerForS3TestDataIntegration(t *te
 	if os.Getenv("K8S_INTEGRATION_TEST") != "1" {
 		t.Skip("set K8S_INTEGRATION_TEST=1 to run against a real cluster")
 	}
-	t.Setenv("SERVICE_URL", "http://eval-hub")
+
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	helper, err := NewKubernetesHelper()
 	if err != nil {
@@ -494,11 +493,11 @@ func TestCreateBenchmarkResourcesAddsInitContainerForS3TestDataIntegration(t *te
 			Resource: api.Resource{ID: uuid.NewString()},
 		},
 		EvaluationJobConfig: api.EvaluationJobConfig{
-			Model: api.ModelRef{
+			Model: &api.ModelRef{
 				URL:  "http://model",
 				Name: "model",
 			},
-			Benchmarks: []api.BenchmarkConfig{
+			Benchmarks: []api.EvaluationBenchmarkConfig{
 				{
 					Ref:        api.Ref{ID: "arc_easy"},
 					ProviderID: "lm_evaluation_harness",
@@ -527,12 +526,9 @@ func TestCreateBenchmarkResourcesAddsInitContainerForS3TestDataIntegration(t *te
 		t.Fatalf("expected 1 job, got %d", len(jobs))
 	}
 	job := jobs[0]
-	if len(job.Spec.Template.Spec.InitContainers) != 1 {
-		t.Fatalf("expected 1 init container, got %d", len(job.Spec.Template.Spec.InitContainers))
-	}
-	initContainer := job.Spec.Template.Spec.InitContainers[0]
-	if initContainer.Name != initContainerName {
-		t.Fatalf("expected init container name %q, got %q", initContainerName, initContainer.Name)
+	initContainer := findContainer(job.Spec.Template.Spec.InitContainers, initContainerName)
+	if initContainer == nil {
+		t.Fatal("expected test-data init container")
 	}
 
 	var foundBucketEnv, foundKeyEnv bool
@@ -561,7 +557,7 @@ func TestCreateBenchmarkResourcesAddsInitContainerForS3TestDataIntegration(t *te
 		}
 		if volume.Name == testDataSecretVolumeName {
 			foundSecretVolume = true
-			if volume.VolumeSource.Secret == nil || volume.VolumeSource.Secret.SecretName != "s3-secret" {
+			if volume.Secret == nil || volume.Secret.SecretName != "s3-secret" {
 				t.Fatalf("expected secret volume %q with secret %q", testDataSecretVolumeName, "s3-secret")
 			}
 		}

@@ -5,6 +5,28 @@ import (
 	"time"
 )
 
+// ResultType identifies what kind of data a metric produces, allowing downstream
+// consumers (e.g. the EvalHub UI) to select the correct comparison renderer
+// without falling back to fragile shape-based inference.
+type ResultType string
+
+const (
+	ResultTypeNumeric        ResultType = "numeric"
+	ResultTypeCategorical    ResultType = "categorical"
+	ResultTypeArrayOrdered   ResultType = "array_ordered"
+	ResultTypeArrayUnordered ResultType = "array_unordered"
+	ResultTypeTimeSeries     ResultType = "time_series"
+)
+
+// DefaultResultType is the backward-compatible default for results that predate the field.
+const DefaultResultType = ResultTypeNumeric
+
+// MetricSchema describes metadata for a single metric in metrics_schema.
+type MetricSchema struct {
+	Name string     `json:"name" validate:"required"`
+	Type ResultType `json:"type" validate:"required,oneof=numeric categorical array_ordered array_unordered time_series"`
+}
+
 // State represents the evaluation state enum
 type State string
 
@@ -21,6 +43,17 @@ const (
 func IsBenchmarkTerminalState(s State) bool {
 	return s == StateCompleted || s == StateFailed || s == StateCancelled
 }
+
+type JobPhase string
+
+const (
+	JobPhaseInitializing        JobPhase = "initializing"
+	JobPhaseLoadingData         JobPhase = "loading_data"
+	JobPhaseRunningEvaluation   JobPhase = "running_evaluation"
+	JobPhasePostProcessing      JobPhase = "post_processing"
+	JobPhasePersistingArtifacts JobPhase = "persisting_artifacts"
+	JobPhaseCompleted           JobPhase = "completed"
+)
 
 type OverallState string
 
@@ -62,20 +95,58 @@ func GetOverallState(s string) (OverallState, error) {
 
 // ModelRef represents model specification for evaluation requests
 type ModelRef struct {
-	URL        string         `json:"url" validate:"required"`
+	URL        string         `json:"url" validate:"omitempty,url"` // required if not all benchmarks have pre_recorded_data
 	Name       string         `json:"name" validate:"required"`
 	Auth       *ModelAuth     `json:"auth,omitempty"`
 	Parameters map[string]any `json:"parameters,omitempty"`
+	CardURL    string         `json:"card_url,omitempty"`
 }
 
 type ModelAuth struct {
 	SecretRef string `json:"secret_ref" validate:"required"`
 }
 
+// MessageOrigin represents the origin of a status or error message.
+type MessageOrigin string
+
+const (
+	MessageOriginServer  MessageOrigin = "server"
+	MessageOriginRuntime MessageOrigin = "runtime"
+	MessageOriginAdapter MessageOrigin = "adapter"
+	MessageOriginSDK     MessageOrigin = "sdk"
+)
+
 // MessageInfo represents a message from a downstream service
 type MessageInfo struct {
-	Message     string `json:"message"`
-	MessageCode string `json:"message_code"`
+	Message       string        `json:"message" validate:"required"`
+	MessageCode   string        `json:"message_code" validate:"required"`
+	MessageOrigin MessageOrigin `json:"message_origin,omitempty"`
+}
+
+// WithMessageOrigin sets origin on message and returns it (nil-safe).
+func WithMessageOrigin(m *MessageInfo, origin MessageOrigin) *MessageInfo {
+	if m != nil {
+		m.MessageOrigin = origin
+	}
+	return m
+}
+
+// DefaultMessageOrigin sets origin on message when unset (nil-safe).
+func DefaultMessageOrigin(m *MessageInfo, origin MessageOrigin) *MessageInfo {
+	if m != nil && m.MessageOrigin == "" {
+		m.MessageOrigin = origin
+	}
+	return m
+}
+
+// StampRuntimeMessageOrigins defaults missing origins on benchmark error and
+// warning messages to runtime, preserving any origin already set on the event.
+func (e *BenchmarkStatusEvent) StampRuntimeMessageOrigins() {
+	if e == nil {
+		return
+	}
+	DefaultMessageOrigin(e.ErrorMessage, MessageOriginRuntime)
+	DefaultMessageOrigin(e.WarningMessage, MessageOriginRuntime)
 }
 
 type PrimaryScore struct {
@@ -84,7 +155,8 @@ type PrimaryScore struct {
 }
 
 type PassCriteria struct {
-	Threshold float32 `mapstructure:"threshold" json:"threshold,omitempty" validate:"omitempty,number"`
+	// The *float32 is a hack to avoid validation failure when threshold=0
+	Threshold *float32 `mapstructure:"threshold" json:"threshold" validate:"required"`
 }
 
 // S3TestDataRef represents S3 source for test data.
@@ -94,20 +166,89 @@ type S3TestDataRef struct {
 	SecretRef string `json:"secret_ref" validate:"required"`
 }
 
-// TestDataRef represents external test data sources.
-type TestDataRef struct {
-	S3 *S3TestDataRef `mapstructure:"s3" json:"s3,omitempty"`
+// PVCTestDataRef represents a PersistentVolumeClaim source for test data.
+// The PVC must exist in the same namespace as the evaluation job and is mounted
+// read-only at /test_data in the adapter container. No init container is used.
+type PVCTestDataRef struct {
+	ClaimName string `json:"claim_name" mapstructure:"claim_name" validate:"required,rfc1123_dns_label"`
+	SubPath   string `json:"sub_path,omitempty" mapstructure:"sub_path,omitempty"`
 }
 
-// BenchmarkConfig represents a reference to a benchmark
-type BenchmarkConfig struct {
-	Ref          `mapstructure:",squash"`
-	ProviderID   string         `mapstructure:"provider_id" json:"provider_id" validate:"required"`
-	Weight       float32        `mapstructure:"weight" json:"weight,omitempty" validate:"omitempty,min=0,max=1"`
-	PrimaryScore *PrimaryScore  `mapstructure:"primary_score" json:"primary_score,omitempty"`
-	PassCriteria *PassCriteria  `mapstructure:"pass_criteria" json:"pass_criteria,omitempty"`
-	Parameters   map[string]any `mapstructure:"parameters" json:"parameters,omitempty"`
-	TestDataRef  *TestDataRef   `mapstructure:"test_data_ref" json:"test_data_ref,omitempty"`
+// GitTestDataRef represents a git repository source for test data.
+// The repository is cloned and checked out at Ref into /test_data before the adapter runs.
+// Only HTTP(S) URLs are supported; SSH URLs (git@host:...) are rejected by validation.
+// When SecretRef is set the URL must use https so credentials are not sent in the clear.
+// Private, loopback, link-local, and cluster-local hosts are rejected (SSRF protection).
+type GitTestDataRef struct {
+	URL       string `json:"url" mapstructure:"url" validate:"required,http_url,git_clone_url"`
+	Ref       string `json:"ref" mapstructure:"ref" validate:"required"`
+	SubPath   string `json:"sub_path,omitempty" mapstructure:"sub_path,omitempty"`
+	SecretRef string `json:"secret_ref,omitempty" mapstructure:"secret_ref,omitempty" validate:"omitempty,rfc1123_dns_label"`
+}
+
+// TestDataRef represents external test data sources.
+// Exactly one of s3, pvc, or git must be set.
+type TestDataRef struct {
+	S3  *S3TestDataRef  `mapstructure:"s3" json:"s3,omitempty" validate:"required_without_all=PVC Git,excluded_with=PVC Git"`
+	PVC *PVCTestDataRef `mapstructure:"pvc" json:"pvc,omitempty" validate:"required_without_all=S3 Git,excluded_with=S3 Git"`
+	Git *GitTestDataRef `mapstructure:"git" json:"git,omitempty" validate:"required_without_all=S3 PVC,excluded_with=S3 PVC"`
+	// Type is the type of test data source.
+	// - data_set: a data set from a data set provider or user-provided data set
+	// - pre_recorded_data: pre-recorded data from a model
+	// If Type is not set, it defaults to data_set.
+	Type string `mapstructure:"type" json:"type,omitempty" validate:"omitempty,oneof=data_set pre_recorded_data"`
+	// ResolvedSHA is the resolved content identity for the test data source (e.g. git commit
+	// SHA). Populated by eval-hub after the init container resolves the ref; not accepted on input.
+	ResolvedSHA string `json:"resolved_sha,omitempty" mapstructure:"resolved_sha,omitempty"`
+}
+
+// HardwareResourceQuantity holds optional Kubernetes CPU or memory request/limit quantities.
+type HardwareResourceQuantity struct {
+	Request string `mapstructure:"request" json:"request,omitempty"`
+	Limit   string `mapstructure:"limit" json:"limit,omitempty"`
+}
+
+// HardwareGPUConfig holds optional GPU resource overrides for a benchmark.
+// Name is the Kubernetes extended resource (e.g. "nvidia.com/gpu").
+// Count is the number of GPUs requested on the Job (requests == limits).
+type HardwareGPUConfig struct {
+	Name  string `mapstructure:"name" json:"name,omitempty"`
+	Count int    `mapstructure:"count" json:"count,omitempty"`
+}
+
+// BenchmarkHardwareConfig is an optional per-benchmark hardware override for Kubernetes runtimes.
+//
+// Two mutually exclusive modes:
+//   - Profile mode: set HardwareProfileName to fetch an OpenDataHub HardwareProfile CR.
+//     Queue, CPU, Memory, and GPU must not be set.
+//   - Direct mode: omit HardwareProfileName and set Queue, CPU, Memory, and/or GPU directly.
+//     Values missing from direct fields fall back to the provider runtime.k8s configuration.
+type BenchmarkHardwareConfig struct {
+	HardwareProfileName string                    `mapstructure:"hardware_profile_name" json:"hardware_profile_name,omitempty" validate:"omitempty,rfc1123_dns_label"`
+	Queue               *QueueConfig              `mapstructure:"queue" json:"queue,omitempty"`
+	CPU                 *HardwareResourceQuantity `mapstructure:"cpu" json:"cpu,omitempty"`
+	Memory              *HardwareResourceQuantity `mapstructure:"memory" json:"memory,omitempty"`
+	GPU                 *HardwareGPUConfig        `mapstructure:"gpu" json:"gpu,omitempty"`
+}
+
+// HasDirectFields reports whether any inline (non-profile) hardware fields are set.
+func (h *BenchmarkHardwareConfig) HasDirectFields() bool {
+	if h == nil {
+		return false
+	}
+	return h.Queue != nil || h.CPU != nil || h.Memory != nil || h.GPU != nil
+}
+
+// EvaluationBenchmarkConfig represents a benchmark reference in an evaluation job request or persisted job config.
+type EvaluationBenchmarkConfig struct {
+	Ref            `mapstructure:",squash"`
+	ProviderID     string                   `mapstructure:"provider_id" json:"provider_id" validate:"required"`
+	Weight         float32                  `mapstructure:"weight" json:"weight,omitempty" validate:"omitempty,min=0"`
+	PrimaryScore   *PrimaryScore            `mapstructure:"primary_score" json:"primary_score,omitempty"`
+	PassCriteria   *PassCriteria            `mapstructure:"pass_criteria" json:"pass_criteria,omitempty"`
+	HardwareConfig *BenchmarkHardwareConfig `mapstructure:"hardware_config" json:"hardware_config,omitempty"`
+	Parameters     map[string]any           `mapstructure:"parameters" json:"parameters,omitempty"`
+	TestDataRef    *TestDataRef             `mapstructure:"test_data_ref" json:"test_data_ref,omitempty"`
 }
 
 // ExperimentTag represents a tag on an experiment
@@ -118,7 +259,7 @@ type ExperimentTag struct {
 
 // ExperimentConfig represents configuration for MLFlow experiment tracking
 type ExperimentConfig struct {
-	Name             string          `json:"name,omitempty"`
+	Name             string          `json:"name,omitempty" validate:"notblank"`
 	Tags             []ExperimentTag `json:"tags,omitempty" validate:"omitempty,max=20,dive"`
 	ArtifactLocation string          `json:"artifact_location,omitempty"`
 }
@@ -140,9 +281,20 @@ type BenchmarkStatus struct {
 	ID             string       `json:"id"`
 	BenchmarkIndex int          `json:"benchmark_index"`
 	Status         State        `json:"status,omitempty"`
+	Phase          JobPhase     `json:"phase,omitempty"`
 	ErrorMessage   *MessageInfo `json:"error_message,omitempty"`
+	WarningMessage *MessageInfo `json:"warning_message,omitempty"`
 	StartedAt      DateTime     `json:"started_at,omitempty" validate:"omitempty,datetime=2006-01-02T15:04:05Z07:00"`
 	CompletedAt    DateTime     `json:"completed_at,omitempty" validate:"omitempty,datetime=2006-01-02T15:04:05Z07:00"`
+}
+
+// JobMeta carries job-level metadata on status events that is not part of benchmark state.
+// The sidecar injects ResolvedSHA for git-source jobs; adapters must not set it.
+type JobMeta struct {
+	// ResolvedSHA is the resolved content identity for the job's test data (e.g. git commit SHA).
+	// Retried on each status event until loaded from .git-metadata, then injected on every
+	// subsequent event. The server skips the update if already persisted on the job.
+	ResolvedSHA string `json:"resolved_sha,omitempty"`
 }
 
 // BenchmarkStatusEvent is used when the job runtime needs to update the status of a benchmark
@@ -150,14 +302,19 @@ type BenchmarkStatusEvent struct {
 	ProviderID     string         `json:"provider_id" validate:"required"`
 	ID             string         `json:"id" validate:"required"`
 	BenchmarkIndex int            `json:"benchmark_index"`
-	Status         State          `json:"status" validate:"required,oneof=pending running completed failed cancelled"`
+	Status         State          `json:"status" validate:"required,oneof=pending running completed failed"`
+	Phase          JobPhase       `json:"phase,omitempty" validate:"omitempty,oneof=initializing loading_data running_evaluation post_processing persisting_artifacts completed"`
 	Metrics        map[string]any `json:"metrics,omitempty"`
+	MetricsSchema  []MetricSchema `json:"metrics_schema,omitempty" validate:"omitempty,dive"`
+	AdditionalInfo map[string]any `json:"additional_info,omitempty"`
 	Artifacts      map[string]any `json:"artifacts,omitempty"`
 	ErrorMessage   *MessageInfo   `json:"error_message,omitempty"`
+	WarningMessage *MessageInfo   `json:"warning_message,omitempty"`
 	StartedAt      DateTime       `json:"started_at,omitempty" validate:"omitempty,datetime=2006-01-02T15:04:05Z07:00"`
 	CompletedAt    DateTime       `json:"completed_at,omitempty" validate:"omitempty,datetime=2006-01-02T15:04:05Z07:00"`
 	MLFlowRunID    string         `json:"mlflow_run_id,omitempty"`
 	LogsPath       string         `json:"logs_path,omitempty"`
+	JobMeta        *JobMeta       `json:"job_meta,omitempty"`
 }
 
 type EvaluationJobState struct {
@@ -165,6 +322,9 @@ type EvaluationJobState struct {
 	Message *MessageInfo `json:"message" validate:"required"`
 }
 
+// StatusEvent is the body of POST /api/v1/evaluations/jobs/{id}/events.
+// BenchmarkStatusEvent must be set. For git-source jobs the sidecar injects
+// JobMeta.ResolvedSHA; adapters must not set it.
 type StatusEvent struct {
 	BenchmarkStatusEvent *BenchmarkStatusEvent `json:"benchmark_status_event" validate:"required"`
 }
@@ -172,8 +332,11 @@ type StatusEvent struct {
 type BenchmarkResult struct {
 	ID             string         `json:"id"`
 	ProviderID     string         `json:"provider_id"`
+	Contacts       []string       `json:"contacts,omitempty"`
 	BenchmarkIndex int            `json:"benchmark_index"`
 	Metrics        map[string]any `json:"metrics,omitempty"`
+	MetricsSchema  []MetricSchema `json:"metrics_schema,omitempty"`
+	AdditionalInfo map[string]any `json:"additional_info,omitempty"`
 	Artifacts      map[string]any `json:"artifacts,omitempty"`
 	MLFlowRunID    string         `json:"mlflow_run_id,omitempty"`
 	LogsPath       string         `json:"logs_path,omitempty"`
@@ -217,22 +380,51 @@ type EvaluationExports struct {
 }
 
 type CollectionRef struct {
-	ID         string            `mapstructure:"id" json:"id" validate:"required"`
-	Benchmarks []BenchmarkConfig `json:"benchmarks,omitempty" validate:"omitempty,dive"`
+	ID         string                      `mapstructure:"id" json:"id" validate:"required"`
+	Benchmarks []EvaluationBenchmarkConfig `json:"benchmarks,omitempty" validate:"omitempty,dive"`
+}
+
+// QueueConfig represents an optional scheduling queue under hardware_config
+// (or the deprecated evaluation.queue field).
+// When Kind is empty, the evaluation job API handler normalizes it to "kueue" before persist/runtime.
+// Precedence at job scheduling time (highest first):
+//  1. Queue-backed HardwareProfile referenced by benchmark.hardware_config.hardware_profile_name
+//  2. benchmark.hardware_config.queue (direct mode)
+//  3. evaluation.hardware_config (fallback when a benchmark has no hardware_config)
+//  4. evaluation.queue (deprecated)
+type QueueConfig struct {
+	Kind string `json:"kind,omitempty" validate:"omitempty,oneof=kueue"`
+	Name string `json:"name" validate:"required,rfc1123_dns_label"`
 }
 
 // EvaluationJobConfig represents evaluation job request schema
 type EvaluationJobConfig struct {
-	Name         string             `json:"name" validate:"required"`
-	Description  *string            `json:"description,omitempty"`
-	Tags         []string           `json:"tags,omitempty" validate:"omitempty,dive,tagname"`
-	Model        ModelRef           `json:"model" validate:"required"`
-	PassCriteria *PassCriteria      `json:"pass_criteria,omitempty"`
-	Benchmarks   []BenchmarkConfig  `json:"benchmarks,omitempty" validate:"omitempty,required_without=Collection,dive"`
-	Collection   *CollectionRef     `json:"collection,omitempty" validate:"omitempty,required_without=Benchmarks"`
-	Experiment   *ExperimentConfig  `json:"experiment,omitempty"`
-	Custom       *map[string]any    `json:"custom,omitempty"`
-	Exports      *EvaluationExports `json:"exports,omitempty"`
+	Name           string                      `json:"name" validate:"required"`
+	Description    *string                     `json:"description,omitempty"`
+	Tags           []string                    `json:"tags,omitempty" validate:"omitempty,dive,tagname"`
+	Model          *ModelRef                   `json:"model" validate:"required"`
+	PassCriteria   *PassCriteria               `json:"pass_criteria,omitempty"`
+	Benchmarks     []EvaluationBenchmarkConfig `json:"benchmarks,omitempty" validate:"omitempty,required_without=Collection,dive"`
+	Collection     *CollectionRef              `json:"collection,omitempty" validate:"omitempty,required_without=Benchmarks"`
+	Experiment     *ExperimentConfig           `json:"experiment,omitempty"`
+	Custom         *map[string]any             `json:"custom,omitempty"`
+	Exports        *EvaluationExports          `json:"exports,omitempty"`
+	HardwareConfig *BenchmarkHardwareConfig    `json:"hardware_config,omitempty"`
+	// Queue is deprecated. Prefer benchmark.hardware_config or evaluation.hardware_config.
+	// Used only when neither hardware_config is set. Will be removed in a future release.
+	Queue *QueueConfig `json:"queue,omitempty"`
+}
+
+// EffectiveHardwareConfig returns the per-benchmark hardware_config when set,
+// otherwise the evaluation-level hardware_config fallback.
+func EffectiveHardwareConfig(benchmark *EvaluationBenchmarkConfig, evaluation *EvaluationJobConfig) *BenchmarkHardwareConfig {
+	if benchmark != nil && benchmark.HardwareConfig != nil {
+		return benchmark.HardwareConfig
+	}
+	if evaluation != nil {
+		return evaluation.HardwareConfig
+	}
+	return nil
 }
 
 type EvaluationResource struct {
@@ -267,7 +459,8 @@ type EvaluationTest struct {
 }
 
 type BenchmarkTest struct {
-	PrimaryScore float32 `json:"primary_score"`
-	Threshold    float32 `json:"threshold"`
-	Pass         bool    `json:"pass"`
+	PrimaryScore       float32 `json:"primary_score"`
+	PrimaryScoreMetric string  `json:"primary_score_metric"`
+	Threshold          float32 `json:"threshold"`
+	Pass               bool    `json:"pass"`
 }

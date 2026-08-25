@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
+	"github.com/eval-hub/eval-hub/internal/safefile"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
@@ -44,13 +47,14 @@ func newHTTPClient(timeout time.Duration, tlsConfig *tls.Config, isOTELEnabled b
 // When insecureSkipVerify is true, custom CA files are not read: verification is off, so loading a CA
 // would not affect trust and skipping avoids failing on missing paths in local/test environments.
 // When caCertPath is empty and insecureSkipVerify is false, system roots are used (default *tls.Config).
+// MLflow and OCI callers always pass insecureSkipVerify=false; skip-verify is not supported for those TLS paths.
 func buildTLSConfig(caCertPath string, insecureSkipVerify bool, logger *slog.Logger, certLabel string) (*tls.Config, error) {
 	tlsConfig := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		MaxVersion: tls.VersionTLS13,
 	}
 	if caCertPath != "" && !insecureSkipVerify {
-		caCert, err := os.ReadFile(caCertPath)
+		caCert, err := safefile.ReadFile(filepath.Dir(caCertPath), filepath.Base(caCertPath))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read %s CA certificate at %s: %w", certLabel, caCertPath, err)
 		}
@@ -66,6 +70,19 @@ func buildTLSConfig(caCertPath string, insecureSkipVerify bool, logger *slog.Log
 		logger.Warn("TLS certificate verification is disabled", "label", certLabel)
 	}
 	return tlsConfig, nil
+}
+
+// schemeRequiresTLS returns false only for an explicit "http" scheme;
+// all other cases default to TLS. BaseURL scheme is validated by ResolvePort.
+func schemeRequiresTLS(rawURL string) bool {
+	if rawURL == "" {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return true
+	}
+	return u.Scheme != "http"
 }
 
 // NewHTTPClient creates an HTTP client for the eval-hub service from config.
@@ -92,7 +109,7 @@ func NewEvalHubHTTPClient(config *config.Config, isOTELEnabled bool, logger *slo
 
 	var tlsConfig *tls.Config
 	var err error
-	if cfg != nil {
+	if cfg != nil && schemeRequiresTLS(cfg.BaseURL) {
 		tlsConfig, err = buildTLSConfig(caCertPath, insecureSkipVerify, logger, "EvalHub")
 		if err != nil {
 			return nil, err
@@ -118,18 +135,68 @@ func NewMLFlowHTTPClient(serviceConfig *config.Config, isOTELEnabled bool, logge
 		timeout = mlflowConfig.HTTPTimeout
 	}
 
-	tlsConfig, err := buildTLSConfig(mlflowConfig.CACertPath, mlflowConfig.InsecureSkipVerify, logger, "MLflow")
-	if err != nil {
-		return nil, err
+	// TLS verification is always enabled for MLflow; use CACertPath for custom CAs.
+	var tlsConfig *tls.Config
+	if schemeRequiresTLS(mlflowConfig.TrackingURI) {
+		var err error
+		tlsConfig, err = buildTLSConfig(mlflowConfig.CACertPath, false, logger, "MLflow")
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	client := newHTTPClient(timeout, tlsConfig, isOTELEnabled, logger, "MLflow")
 	return client, nil
 }
 
+// NewModelHTTPClient creates an HTTP client for the model credential-injection proxy.
+// When Sidecar.Model is nil, system defaults are used (no custom CA, standard timeout).
+// CACertPath is always set to the potential ca_cert file in the real secret mount; if the
+// file does not exist (secret has no ca_cert key) the client falls back to system roots
+// rather than failing startup.
+func NewModelHTTPClient(serviceConfig *config.Config, isOTELEnabled bool, logger *slog.Logger) (*http.Client, error) {
+	if serviceConfig == nil || serviceConfig.Sidecar == nil {
+		return nil, nil
+	}
+	mc := serviceConfig.Sidecar.Model
+	timeout := DefaultHTTPTimeout
+	if mc != nil && mc.HTTPTimeout > 0 {
+		timeout = mc.HTTPTimeout
+	}
+	caCertPath := ""
+	if mc != nil && mc.AuthSecretMountPath != "" {
+		candidate := mc.AuthSecretMountPath + "/ca_cert"
+		if _, statErr := os.Stat(candidate); statErr == nil {
+			caCertPath = candidate
+		} else {
+			logger.Info("Model CA cert absent in secret mount, using system roots", "path", candidate)
+		}
+	}
+	insecureSkipVerify := DefaultInsecureSkipVerify
+	if mc != nil && mc.InsecureSkipVerify {
+		insecureSkipVerify = mc.InsecureSkipVerify
+	}
+	targetURL := ""
+	if mc != nil {
+		targetURL = mc.URL
+	}
+	var tlsConfig *tls.Config
+	if schemeRequiresTLS(targetURL) {
+		var err error
+		tlsConfig, err = buildTLSConfig(caCertPath, insecureSkipVerify, logger, "Model")
+		if err != nil {
+			return nil, err
+		}
+	}
+	client := newHTTPClient(timeout, tlsConfig, isOTELEnabled, logger, "Model")
+	return client, nil
+}
+
 // NewOCIHTTPClient creates an HTTP client for the OCI registry from config (TLS, timeout).
-// Registry host comes from the job spec, not sidecar.oci.host; Host may be empty.
-// Returns (nil, nil) only when Sidecar.OCI is nil.
+// Registry host comes from the job spec, not this config. When Sidecar.OCI is nil, defaults
+// are used; non-nil sidecar.oci in sidecar_config.json supplies optional CA and http_timeout
+// overrides. TLS verification is always enabled.
+// Returns (nil, nil) only when Sidecar is nil.
 func NewOCIHTTPClient(serviceConfig *config.Config, isOTELEnabled bool, logger *slog.Logger) (*http.Client, error) {
 	if serviceConfig == nil || serviceConfig.Sidecar == nil {
 		return nil, nil
@@ -143,11 +210,7 @@ func NewOCIHTTPClient(serviceConfig *config.Config, isOTELEnabled bool, logger *
 	if ociConfig != nil && ociConfig.CACertPath != "" {
 		caCertPath = ociConfig.CACertPath
 	}
-	insecureSkipVerify := DefaultInsecureSkipVerify
-	if ociConfig != nil && ociConfig.InsecureSkipVerify {
-		insecureSkipVerify = ociConfig.InsecureSkipVerify
-	}
-	tlsConfig, err := buildTLSConfig(caCertPath, insecureSkipVerify, logger, "OCI")
+	tlsConfig, err := buildTLSConfig(caCertPath, false, logger, "OCI")
 	if err != nil {
 		return nil, err
 	}

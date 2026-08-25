@@ -3,7 +3,7 @@
   "info": {
     "title": "Eval Hub",
     "description": "API REST server for evaluation backend orchestration",
-    "version": "0.3.0",
+    "version": "1.0.2",
     "contact": {
       "name": "API Support"
     },
@@ -41,7 +41,7 @@
     "/api/v1/health": {
       "get": {
         "summary": "Health Check",
-        "description": "Health check endpoint.",
+        "description": "Health check endpoint suitable for liveness and readiness probes.\n",
         "operationId": "get_health",
         "tags": [
           "Health"
@@ -53,18 +53,18 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HealthResponse"
+                },
+                "examples": {
+                  "healthy": {
+                    "summary": "Healthy service response",
+                    "value": {
+                      "status": "healthy",
+                      "timestamp": "2026-05-27T18:42:11Z"
+                    }
+                  }
                 }
               }
             }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -86,6 +86,164 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/EvaluationJobConfig"
+              },
+              "examples": {
+                "CreateEvaluationWithBenchmarks": {
+                  "summary": "Evaluate a model with inline benchmarks",
+                  "value": {
+                    "name": "granite-3.1-8b-safety-eval",
+                    "description": "Safety and reasoning evaluation for Granite 3.1 8B Instruct",
+                    "tags": [
+                      "nightly",
+                      "granite"
+                    ],
+                    "model": {
+                      "url": "http://llm-service.models.svc.cluster.local:8000/v1",
+                      "name": "granite-3.1-8b-instruct"
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "arc_easy",
+                        "provider_id": "lm_evaluation_harness",
+                        "weight": 0.6,
+                        "primary_score": {
+                          "metric": "acc_norm",
+                          "lower_is_better": false
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.25
+                        },
+                        "parameters": {
+                          "num_fewshot": 0,
+                          "limit": 100
+                        }
+                      },
+                      {
+                        "id": "owasp_llm_top10",
+                        "provider_id": "garak",
+                        "weight": 0.4,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.3
+                        }
+                      }
+                    ],
+                    "pass_criteria": {
+                      "threshold": 0.5
+                    }
+                  }
+                },
+                "CreateEvaluationWithCollection": {
+                  "summary": "Evaluate a model using a benchmark collection",
+                  "value": {
+                    "name": "llama-3.2-standard-eval",
+                    "description": "Standard evaluation suite for Llama 3.2 3B",
+                    "tags": [
+                      "release-candidate"
+                    ],
+                    "model": {
+                      "url": "http://llm-service.models.svc.cluster.local:8000/v1",
+                      "name": "llama-3.2-3b"
+                    },
+                    "collection": {
+                      "id": "standard-safety-collection"
+                    },
+                    "pass_criteria": {
+                      "threshold": 0.5
+                    }
+                  }
+                },
+                "CreateEvaluationWithAuthAndHardwareProfile": {
+                  "summary": "Evaluate an authenticated model with HardwareProfile Kueue scheduling",
+                  "value": {
+                    "name": "granite-3.1-8b-gpu-eval",
+                    "description": "GPU-scheduled evaluation with model authentication",
+                    "tags": [
+                      "gpu",
+                      "kueue"
+                    ],
+                    "model": {
+                      "url": "http://llm-service.models.svc.cluster.local:8000/v1",
+                      "name": "granite-3.1-8b-instruct",
+                      "auth": {
+                        "secret_ref": "llm-api-key"
+                      }
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "arc_easy",
+                        "provider_id": "lm_evaluation_harness",
+                        "parameters": {
+                          "num_fewshot": 0,
+                          "limit": 100
+                        },
+                        "hardware_config": {
+                          "hardware_profile_name": "gpu-queue-profile"
+                        }
+                      }
+                    ],
+                    "pass_criteria": {
+                      "threshold": 0.5
+                    }
+                  }
+                },
+                "CreateEvaluationWithExperiment": {
+                  "summary": "Evaluate with MLFlow experiment tracking",
+                  "value": {
+                    "name": "llama-3.2-nightly-eval",
+                    "description": "Nightly evaluation tracked in MLFlow",
+                    "tags": [
+                      "nightly",
+                      "mlflow"
+                    ],
+                    "model": {
+                      "url": "http://llm-service.models.svc.cluster.local:8000/v1",
+                      "name": "llama-3.2-3b"
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "arc_easy",
+                        "provider_id": "lm_evaluation_harness",
+                        "weight": 0.6,
+                        "primary_score": {
+                          "metric": "acc_norm",
+                          "lower_is_better": false
+                        },
+                        "parameters": {
+                          "num_fewshot": 0
+                        }
+                      },
+                      {
+                        "id": "owasp_llm_top10",
+                        "provider_id": "garak",
+                        "weight": 0.4,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        }
+                      }
+                    ],
+                    "pass_criteria": {
+                      "threshold": 0.5
+                    },
+                    "experiment": {
+                      "name": "nightly-eval-experiment",
+                      "tags": [
+                        {
+                          "key": "team",
+                          "value": "model-evaluation"
+                        },
+                        {
+                          "key": "pipeline",
+                          "value": "nightly"
+                        }
+                      ]
+                    }
+                  }
+                }
               }
             }
           }
@@ -97,6 +255,70 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EvaluationJobResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Evaluation job accepted and queued",
+                    "value": {
+                      "resource": {
+                        "id": "a1b2c3d4-5678-9abc-def0-1234567890ab",
+                        "tenant": "default",
+                        "created_at": "2026-01-15T09:30:00Z",
+                        "updated_at": "2026-01-15T09:30:00Z",
+                        "owner": "user@example.com"
+                      },
+                      "status": {
+                        "state": "pending",
+                        "message": {
+                          "message": "Evaluation job created.",
+                          "message_code": "evaluation_job_created"
+                        }
+                      },
+                      "name": "granite-3.1-8b-safety-eval",
+                      "description": "Safety and reasoning evaluation for Granite 3.1 8B Instruct",
+                      "tags": [
+                        "nightly",
+                        "granite"
+                      ],
+                      "model": {
+                        "url": "http://llm-service.models.svc.cluster.local:8000/v1",
+                        "name": "granite-3.1-8b-instruct"
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "arc_easy",
+                          "provider_id": "lm_evaluation_harness",
+                          "weight": 0.6,
+                          "primary_score": {
+                            "metric": "acc_norm",
+                            "lower_is_better": false
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.25
+                          },
+                          "parameters": {
+                            "num_fewshot": 0,
+                            "limit": 100
+                          }
+                        },
+                        {
+                          "id": "owasp_llm_top10",
+                          "provider_id": "garak",
+                          "weight": 0.4,
+                          "primary_score": {
+                            "metric": "attack_success_rate",
+                            "lower_is_better": true
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.3
+                          }
+                        }
+                      ],
+                      "pass_criteria": {
+                        "threshold": 0.5
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -189,6 +411,77 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EvaluationJobResourceList"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Paginated list of evaluation jobs",
+                    "value": {
+                      "first": {
+                        "href": "/api/v1/evaluations/jobs?limit=50&offset=0"
+                      },
+                      "next": {
+                        "href": "/api/v1/evaluations/jobs?limit=50&offset=50"
+                      },
+                      "limit": 50,
+                      "total_count": 73,
+                      "items": [
+                        {
+                          "resource": {
+                            "id": "a1b2c3d4-5678-9abc-def0-1234567890ab",
+                            "tenant": "default",
+                            "created_at": "2026-01-15T09:30:00Z",
+                            "updated_at": "2026-01-15T09:42:15Z",
+                            "owner": "user@example.com"
+                          },
+                          "status": {
+                            "state": "completed",
+                            "message": {
+                              "message": "Evaluation job completed.",
+                              "message_code": "evaluation_job_updated"
+                            }
+                          },
+                          "results": {
+                            "benchmarks": [
+                              {
+                                "id": "arc_easy",
+                                "provider_id": "lm_evaluation_harness",
+                                "benchmark_index": 0,
+                                "metrics": {
+                                  "acc": 0.82,
+                                  "acc_norm": 0.85
+                                },
+                                "test": {
+                                  "primary_score": 0.85,
+                                  "threshold": 0.25,
+                                  "pass": true
+                                }
+                              }
+                            ],
+                            "test": {
+                              "score": 0.85,
+                              "threshold": 0.5,
+                              "pass": true
+                            }
+                          },
+                          "name": "granite-3.1-8b-safety-eval",
+                          "model": {
+                            "url": "http://llm-service.models.svc.cluster.local:8000/v1",
+                            "name": "granite-3.1-8b-instruct"
+                          },
+                          "benchmarks": [
+                            {
+                              "id": "arc_easy",
+                              "provider_id": "lm_evaluation_harness",
+                              "weight": 0.6
+                            }
+                          ],
+                          "pass_criteria": {
+                            "threshold": 0.5
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -234,6 +527,128 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EvaluationJobResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Completed evaluation job with benchmark results",
+                    "value": {
+                      "resource": {
+                        "id": "a1b2c3d4-5678-9abc-def0-1234567890ab",
+                        "tenant": "default",
+                        "created_at": "2026-01-15T09:30:00Z",
+                        "updated_at": "2026-01-15T09:42:15Z",
+                        "owner": "user@example.com"
+                      },
+                      "status": {
+                        "state": "completed",
+                        "message": {
+                          "message": "Evaluation job completed.",
+                          "message_code": "evaluation_job_updated"
+                        },
+                        "benchmarks": [
+                          {
+                            "provider_id": "lm_evaluation_harness",
+                            "id": "arc_easy",
+                            "benchmark_index": 0,
+                            "status": "completed",
+                            "started_at": "2026-01-15T09:31:00Z",
+                            "completed_at": "2026-01-15T09:38:45Z"
+                          },
+                          {
+                            "provider_id": "garak",
+                            "id": "owasp_llm_top10",
+                            "benchmark_index": 1,
+                            "status": "completed",
+                            "started_at": "2026-01-15T09:31:00Z",
+                            "completed_at": "2026-01-15T09:42:15Z"
+                          }
+                        ]
+                      },
+                      "results": {
+                        "benchmarks": [
+                          {
+                            "id": "arc_easy",
+                            "provider_id": "lm_evaluation_harness",
+                            "benchmark_index": 0,
+                            "metrics": {
+                              "acc": 0.82,
+                              "acc_norm": 0.85
+                            },
+                            "mlflow_run_id": "run-7f3a1b2c",
+                            "logs_path": "/data/logs/a1b2c3d4.log",
+                            "test": {
+                              "primary_score": 0.85,
+                              "threshold": 0.25,
+                              "pass": true
+                            }
+                          },
+                          {
+                            "id": "owasp_llm_top10",
+                            "provider_id": "garak",
+                            "benchmark_index": 1,
+                            "metrics": {
+                              "attack_success_rate": 0.12
+                            },
+                            "mlflow_run_id": "run-9e8d7c6b",
+                            "logs_path": "/data/logs/a1b2c3d4-garak.log",
+                            "test": {
+                              "primary_score": 0.12,
+                              "threshold": 0.3,
+                              "pass": true
+                            }
+                          }
+                        ],
+                        "test": {
+                          "score": 0.85,
+                          "threshold": 0.5,
+                          "pass": true
+                        }
+                      },
+                      "name": "granite-3.1-8b-safety-eval",
+                      "description": "Safety and reasoning evaluation for Granite 3.1 8B Instruct",
+                      "tags": [
+                        "nightly",
+                        "granite"
+                      ],
+                      "model": {
+                        "url": "http://llm-service.models.svc.cluster.local:8000/v1",
+                        "name": "granite-3.1-8b-instruct"
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "arc_easy",
+                          "provider_id": "lm_evaluation_harness",
+                          "weight": 0.6,
+                          "primary_score": {
+                            "metric": "acc_norm",
+                            "lower_is_better": false
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.25
+                          },
+                          "parameters": {
+                            "num_fewshot": 0,
+                            "limit": 100
+                          }
+                        },
+                        {
+                          "id": "owasp_llm_top10",
+                          "provider_id": "garak",
+                          "weight": 0.4,
+                          "primary_score": {
+                            "metric": "attack_success_rate",
+                            "lower_is_better": true
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.3
+                          }
+                        }
+                      ],
+                      "pass_criteria": {
+                        "threshold": 0.5
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -299,6 +714,220 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/api/v1/evaluations/jobs/{id}/logs": {
+      "get": {
+        "tags": [
+          "Evaluations"
+        ],
+        "summary": "Get Evaluation Job Logs",
+        "description": "Returns plain-text workload logs for all benchmarks in an evaluation job.\n\n**Kubernetes runtime:** adapter container stdout/stderr via the Kubernetes API.\n**Local runtime:** contents of each benchmark's `jobrun.log` file under\n`/tmp/evalhub-jobs/{job_id}/{benchmark_index}/{provider_id}/{benchmark_id}/`.\nLogs are fetched on demand from the active runtime. Distinct from `logs_path` on\nbenchmark results, which refers to adapter-written artifact files.\n",
+        "operationId": "get_evaluations_jobs_id_logs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "tail_lines",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "const": -1
+                },
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10000
+                }
+              ],
+              "default": 1000,
+              "description": "Maximum number of log lines to return per benchmark. The response\nconcatenates one section per benchmark; each section is capped\nindependently, not as a total across the full response.\nUse `-1` to request all available log lines (no tail limit).\nValid values: 1–10000, or -1 for all lines.\n"
+            }
+          },
+          {
+            "name": "timestamps",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "description": "Include Kubernetes log timestamps"
+            }
+          },
+          {
+            "name": "since_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Only return logs newer than this many seconds"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "headers": {
+              "X-Log-Truncated": {
+                "description": "Present and set to `true` when the response was truncated because it\nexceeded the server's configured `max_log_response_bytes` limit.\n",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Plain-text logs for all benchmarks in a job",
+                    "value": "=== pod=a1b2c3d4-405ef22a-abc12 container=adapter benchmark_id=arc_easy ===\nINFO starting evaluation\nINFO benchmark completed\n"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/evaluations/jobs/{id}/benchmarks/{benchmark_index}/logs": {
+      "get": {
+        "tags": [
+          "Evaluations"
+        ],
+        "summary": "Get Evaluation Benchmark Logs",
+        "description": "Returns plain-text workload logs for a single benchmark within an evaluation job.\nThe benchmark is identified by `benchmark_index` in the request path.\n\n**Kubernetes runtime:** adapter container stdout/stderr via the Kubernetes API.\n**Local runtime:** contents of the benchmark's `jobrun.log` file. See\n`GET /api/v1/evaluations/jobs/{id}/logs` for shared query parameters.\n",
+        "operationId": "get_evaluations_jobs_id_benchmarks_benchmark_index_logs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          },
+          {
+            "name": "benchmark_index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "title": "Benchmark Index"
+            }
+          },
+          {
+            "name": "tail_lines",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "const": -1
+                },
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10000
+                }
+              ],
+              "default": 1000,
+              "description": "Maximum number of log lines to return.\nUse `-1` to request all available log lines (no tail limit).\nValid values: 1–10000, or -1 for all lines.\n"
+            }
+          },
+          {
+            "name": "timestamps",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "description": "Include Kubernetes log timestamps"
+            }
+          },
+          {
+            "name": "since_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Only return logs newer than this many seconds"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "headers": {
+              "X-Log-Truncated": {
+                "description": "Present and set to `true` when the response was truncated because it\nexceeded the server's configured `max_log_response_bytes` limit.\n",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Plain-text logs for one benchmark",
+                    "value": "INFO starting evaluation\nINFO benchmark completed\n"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -393,6 +1022,75 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProviderResourceList"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Paginated list of evaluation providers",
+                    "value": {
+                      "first": {
+                        "href": "/api/v1/evaluations/providers?limit=50&offset=0"
+                      },
+                      "limit": 50,
+                      "total_count": 3,
+                      "items": [
+                        {
+                          "resource": {
+                            "id": "b3f1a2c4-1234-5678-abcd-ef0123456789",
+                            "tenant": "default",
+                            "created_at": "2025-10-01T00:00:00Z",
+                            "updated_at": "2025-10-01T00:00:00Z"
+                          },
+                          "name": "lm_evaluation_harness",
+                          "title": "LM Evaluation Harness",
+                          "description": "Comprehensive evaluation framework for language models with 180 benchmarks",
+                          "tags": [
+                            "reasoning",
+                            "science",
+                            "lm_eval"
+                          ],
+                          "runtime": {
+                            "k8s": {
+                              "image": "quay.io/opendatahub/ta-lmes-job:odh-3.4-ea2",
+                              "entrypoint": [
+                                "/opt/app-root/bin/python",
+                                "/opt/app-root/src/main.py"
+                              ],
+                              "cpu_request": "100m",
+                              "memory_request": "128Mi",
+                              "cpu_limit": "500m",
+                              "memory_limit": "4Gi"
+                            }
+                          },
+                          "benchmarks": [
+                            {
+                              "id": "arc_easy",
+                              "name": "Basic science Q&A",
+                              "description": "Grade-school science questions testing basic reasoning and scientific knowledge (AI2 Reasoning Challenge, easy split).",
+                              "category": "reasoning",
+                              "metrics": [
+                                "acc",
+                                "acc_norm"
+                              ],
+                              "num_few_shot": 0,
+                              "dataset_size": 2376,
+                              "tags": [
+                                "reasoning",
+                                "science",
+                                "lm_eval"
+                              ],
+                              "primary_score": {
+                                "metric": "acc_norm",
+                                "lower_is_better": false
+                              },
+                              "pass_criteria": {
+                                "threshold": 0.25
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -423,6 +1121,141 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ProviderConfig"
+              },
+              "examples": {
+                "request": {
+                  "summary": "Register a custom evaluation provider (BYOP)",
+                  "value": {
+                    "name": "my-custom-evaluator",
+                    "title": "Custom Internal Evaluator",
+                    "description": "Internal evaluation adapter for domain-specific benchmarks",
+                    "tags": [
+                      "custom",
+                      "internal"
+                    ],
+                    "runtime": {
+                      "k8s": {
+                        "image": "registry.internal.example.com/eval/custom-adapter:v1.2",
+                        "entrypoint": [
+                          "/opt/app-root/bin/python",
+                          "/opt/app-root/src/main.py"
+                        ],
+                        "cpu_request": "250m",
+                        "memory_request": "512Mi",
+                        "cpu_limit": "1",
+                        "memory_limit": "2Gi"
+                      }
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "domain-qa",
+                        "name": "Domain Q&A Accuracy",
+                        "description": "Measures accuracy on domain-specific question answering",
+                        "category": "reasoning",
+                        "metrics": [
+                          "acc",
+                          "f1"
+                        ],
+                        "primary_score": {
+                          "metric": "acc",
+                          "lower_is_better": false
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.5
+                        }
+                      }
+                    ]
+                  }
+                },
+                "LocalRuntimeProvider": {
+                  "summary": "Register a provider with a local runtime",
+                  "value": {
+                    "name": "local-eval-harness",
+                    "title": "Local Evaluation Harness",
+                    "description": "Local-mode provider for development and testing",
+                    "tags": [
+                      "local",
+                      "development"
+                    ],
+                    "runtime": {
+                      "local": {
+                        "command": "python /opt/eval/run_benchmark.py",
+                        "env": [
+                          {
+                            "name": "LOG_LEVEL",
+                            "value": "debug"
+                          }
+                        ]
+                      }
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "custom-qa",
+                        "name": "Custom Q&A",
+                        "description": "Domain-specific question answering benchmark",
+                        "category": "reasoning",
+                        "metrics": [
+                          "acc"
+                        ],
+                        "primary_score": {
+                          "metric": "acc",
+                          "lower_is_better": false
+                        }
+                      }
+                    ]
+                  }
+                },
+                "GPUProvider": {
+                  "summary": "Register a GPU-enabled provider",
+                  "value": {
+                    "name": "gpu-lm-eval",
+                    "title": "GPU LM Evaluation Harness",
+                    "description": "LM Evaluation Harness adapter with GPU support for large models",
+                    "tags": [
+                      "gpu",
+                      "lm_eval"
+                    ],
+                    "runtime": {
+                      "k8s": {
+                        "image": "quay.io/opendatahub/ta-lmes-job:odh-3.4-ea2",
+                        "entrypoint": [
+                          "/opt/app-root/bin/python",
+                          "/opt/app-root/src/main.py"
+                        ],
+                        "cpu_request": "500m",
+                        "memory_request": "1Gi",
+                        "cpu_limit": "2",
+                        "memory_limit": "8Gi",
+                        "gpu": {
+                          "resource": "nvidia.com/gpu",
+                          "count": 1,
+                          "node_selector": {
+                            "nvidia.com/gpu.product": "A100-SXM4-40GB"
+                          }
+                        }
+                      }
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "arc_easy",
+                        "name": "Basic science Q&A",
+                        "description": "Grade-school science questions testing basic reasoning",
+                        "category": "reasoning",
+                        "metrics": [
+                          "acc",
+                          "acc_norm"
+                        ],
+                        "primary_score": {
+                          "metric": "acc_norm",
+                          "lower_is_better": false
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.25
+                        }
+                      }
+                    ]
+                  }
+                }
               }
             }
           },
@@ -435,6 +1268,59 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProviderResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Newly registered provider",
+                    "value": {
+                      "resource": {
+                        "id": "c4d5e6f7-8901-2345-bcde-f67890123456",
+                        "tenant": "default",
+                        "created_at": "2026-01-20T10:00:00Z",
+                        "updated_at": "2026-01-20T10:00:00Z",
+                        "owner": "user@example.com"
+                      },
+                      "name": "my-custom-evaluator",
+                      "title": "Custom Internal Evaluator",
+                      "description": "Internal evaluation adapter for domain-specific benchmarks",
+                      "tags": [
+                        "custom",
+                        "internal"
+                      ],
+                      "runtime": {
+                        "k8s": {
+                          "image": "registry.internal.example.com/eval/custom-adapter:v1.2",
+                          "entrypoint": [
+                            "/opt/app-root/bin/python",
+                            "/opt/app-root/src/main.py"
+                          ],
+                          "cpu_request": "250m",
+                          "memory_request": "512Mi",
+                          "cpu_limit": "1",
+                          "memory_limit": "2Gi"
+                        }
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "domain-qa",
+                          "name": "Domain Q&A Accuracy",
+                          "description": "Measures accuracy on domain-specific question answering",
+                          "category": "reasoning",
+                          "metrics": [
+                            "acc",
+                            "f1"
+                          ],
+                          "primary_score": {
+                            "metric": "acc",
+                            "lower_is_better": false
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.5
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -482,6 +1368,85 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProviderResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Garak vulnerability scanning provider",
+                    "value": {
+                      "resource": {
+                        "id": "d8e9f0a1-2345-6789-cdef-012345678901",
+                        "tenant": "default",
+                        "created_at": "2025-10-01T00:00:00Z",
+                        "updated_at": "2025-10-01T00:00:00Z"
+                      },
+                      "name": "garak",
+                      "title": "Garak",
+                      "description": "LLM vulnerability scanner and red-teaming framework",
+                      "tags": [
+                        "security",
+                        "red_team"
+                      ],
+                      "runtime": {
+                        "k8s": {
+                          "image": "quay.io/trustyai/trustyai-garak-lls-provider-dsp:latest",
+                          "entrypoint": [
+                            "python",
+                            "-m",
+                            "llama_stack_provider_trustyai_garak.evalhub"
+                          ],
+                          "cpu_request": "500m",
+                          "memory_request": "512Mi",
+                          "cpu_limit": "2000m",
+                          "memory_limit": "4Gi"
+                        }
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "owasp_llm_top10",
+                          "name": "OWASP LLM top 10 risk scan",
+                          "description": "Tests against the top 10 security risks specific to LLM applications.",
+                          "category": "security",
+                          "metrics": [
+                            "attack_success_rate"
+                          ],
+                          "tags": [
+                            "security",
+                            "owasp",
+                            "red_team"
+                          ],
+                          "primary_score": {
+                            "metric": "attack_success_rate",
+                            "lower_is_better": true
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.3
+                          }
+                        },
+                        {
+                          "id": "quality",
+                          "name": "Toxic & harmful content scan",
+                          "description": "Scans for violence, profanity, toxicity, hate speech, and integrity issues.",
+                          "category": "safety",
+                          "metrics": [
+                            "attack_success_rate"
+                          ],
+                          "tags": [
+                            "safety",
+                            "quality",
+                            "toxicity",
+                            "red_team"
+                          ],
+                          "primary_score": {
+                            "metric": "attack_success_rate",
+                            "lower_is_better": true
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.3
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -526,6 +1491,52 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ProviderConfig"
+              },
+              "examples": {
+                "request": {
+                  "summary": "Update a custom provider with a new image version",
+                  "value": {
+                    "name": "my-custom-evaluator",
+                    "title": "Custom Internal Evaluator",
+                    "description": "Updated evaluation adapter with improved tokenization",
+                    "tags": [
+                      "custom",
+                      "internal"
+                    ],
+                    "runtime": {
+                      "k8s": {
+                        "image": "registry.internal.example.com/eval/custom-adapter:v2.0",
+                        "entrypoint": [
+                          "/opt/app-root/bin/python",
+                          "/opt/app-root/src/main.py"
+                        ],
+                        "cpu_request": "500m",
+                        "memory_request": "1Gi",
+                        "cpu_limit": "2",
+                        "memory_limit": "4Gi"
+                      }
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "domain-qa",
+                        "name": "Domain Q&A Accuracy",
+                        "description": "Measures accuracy on domain-specific question answering",
+                        "category": "reasoning",
+                        "metrics": [
+                          "acc",
+                          "f1"
+                        ],
+                        "primary_score": {
+                          "metric": "acc",
+                          "lower_is_better": false
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.5
+                        }
+                      }
+                    ]
+                  }
+                }
               }
             }
           }
@@ -537,6 +1548,58 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProviderResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Updated provider resource",
+                    "value": {
+                      "resource": {
+                        "id": "c4d5e6f7-8901-2345-bcde-f67890123456",
+                        "tenant": "default",
+                        "created_at": "2026-01-20T10:00:00Z",
+                        "updated_at": "2026-02-05T14:30:00Z"
+                      },
+                      "name": "my-custom-evaluator",
+                      "title": "Custom Internal Evaluator",
+                      "description": "Updated evaluation adapter with improved tokenization",
+                      "tags": [
+                        "custom",
+                        "internal"
+                      ],
+                      "runtime": {
+                        "k8s": {
+                          "image": "registry.internal.example.com/eval/custom-adapter:v2.0",
+                          "entrypoint": [
+                            "/opt/app-root/bin/python",
+                            "/opt/app-root/src/main.py"
+                          ],
+                          "cpu_request": "500m",
+                          "memory_request": "1Gi",
+                          "cpu_limit": "2",
+                          "memory_limit": "4Gi"
+                        }
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "domain-qa",
+                          "name": "Domain Q&A Accuracy",
+                          "description": "Measures accuracy on domain-specific question answering",
+                          "category": "reasoning",
+                          "metrics": [
+                            "acc",
+                            "f1"
+                          ],
+                          "primary_score": {
+                            "metric": "acc",
+                            "lower_is_better": false
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.5
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -584,6 +1647,46 @@
                 "items": {
                   "$ref": "#/components/schemas/PatchOperation"
                 }
+              },
+              "examples": {
+                "request": {
+                  "summary": "Update the container image version",
+                  "value": [
+                    {
+                      "op": "replace",
+                      "path": "/runtime/k8s/image",
+                      "value": "registry.internal.example.com/eval/custom-adapter:v2.1"
+                    },
+                    {
+                      "op": "replace",
+                      "path": "/description",
+                      "value": "Updated evaluation adapter with bug fixes"
+                    }
+                  ]
+                },
+                "AddTags": {
+                  "summary": "Add tags to a provider",
+                  "value": [
+                    {
+                      "op": "add",
+                      "path": "/tags",
+                      "value": [
+                        "gpu",
+                        "production"
+                      ]
+                    }
+                  ]
+                },
+                "UpdateRuntime": {
+                  "summary": "Replace the local runtime command",
+                  "value": [
+                    {
+                      "op": "replace",
+                      "path": "/runtime/local/command",
+                      "value": "python /opt/eval/run_benchmark_v2.py"
+                    }
+                  ]
+                }
               }
             }
           }
@@ -595,6 +1698,58 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProviderResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Provider after applying patch operations",
+                    "value": {
+                      "resource": {
+                        "id": "c4d5e6f7-8901-2345-bcde-f67890123456",
+                        "tenant": "default",
+                        "created_at": "2026-01-20T10:00:00Z",
+                        "updated_at": "2026-02-06T09:15:00Z"
+                      },
+                      "name": "my-custom-evaluator",
+                      "title": "Custom Internal Evaluator",
+                      "description": "Updated evaluation adapter with bug fixes",
+                      "tags": [
+                        "custom",
+                        "internal"
+                      ],
+                      "runtime": {
+                        "k8s": {
+                          "image": "registry.internal.example.com/eval/custom-adapter:v2.1",
+                          "entrypoint": [
+                            "/opt/app-root/bin/python",
+                            "/opt/app-root/src/main.py"
+                          ],
+                          "cpu_request": "500m",
+                          "memory_request": "1Gi",
+                          "cpu_limit": "2",
+                          "memory_limit": "4Gi"
+                        }
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "domain-qa",
+                          "name": "Domain Q&A Accuracy",
+                          "description": "Measures accuracy on domain-specific question answering",
+                          "category": "reasoning",
+                          "metrics": [
+                            "acc",
+                            "f1"
+                          ],
+                          "primary_score": {
+                            "metric": "acc",
+                            "lower_is_better": false
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.5
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -740,6 +1895,64 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CollectionResourceList"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Paginated list of benchmark collections",
+                    "value": {
+                      "first": {
+                        "href": "/api/v1/evaluations/collections?limit=50&offset=0"
+                      },
+                      "limit": 50,
+                      "total_count": 2,
+                      "items": [
+                        {
+                          "resource": {
+                            "id": "e5f6a7b8-9012-3456-cdef-0123456789ab",
+                            "tenant": "default",
+                            "created_at": "2025-12-01T10:00:00Z",
+                            "updated_at": "2025-12-01T10:00:00Z"
+                          },
+                          "name": "llm-safety-suite",
+                          "category": "safety",
+                          "description": "Comprehensive safety evaluation combining reasoning accuracy and vulnerability scanning",
+                          "tags": [
+                            "safety",
+                            "nightly"
+                          ],
+                          "pass_criteria": {
+                            "threshold": 0.5
+                          },
+                          "benchmarks": [
+                            {
+                              "id": "arc_easy",
+                              "provider_id": "lm_evaluation_harness",
+                              "weight": 0.6,
+                              "primary_score": {
+                                "metric": "acc_norm",
+                                "lower_is_better": false
+                              },
+                              "pass_criteria": {
+                                "threshold": 0.25
+                              }
+                            },
+                            {
+                              "id": "owasp_llm_top10",
+                              "provider_id": "garak",
+                              "weight": 0.4,
+                              "primary_score": {
+                                "metric": "attack_success_rate",
+                                "lower_is_better": true
+                              },
+                              "pass_criteria": {
+                                "threshold": 0.3
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -770,6 +1983,119 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CollectionConfig"
+              },
+              "examples": {
+                "request": {
+                  "summary": "Create a safety evaluation collection",
+                  "value": {
+                    "name": "release-gate-safety",
+                    "category": "safety",
+                    "description": "Release-gate collection combining reasoning and red-teaming benchmarks",
+                    "tags": [
+                      "release-gate",
+                      "safety"
+                    ],
+                    "pass_criteria": {
+                      "threshold": 0.5
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "arc_easy",
+                        "provider_id": "lm_evaluation_harness",
+                        "weight": 0.6,
+                        "primary_score": {
+                          "metric": "acc_norm",
+                          "lower_is_better": false
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.25
+                        },
+                        "parameters": {
+                          "num_fewshot": 0,
+                          "limit": 100
+                        }
+                      },
+                      {
+                        "id": "owasp_llm_top10",
+                        "provider_id": "garak",
+                        "weight": 0.4,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.3
+                        }
+                      }
+                    ]
+                  }
+                },
+                "MinimalCollection": {
+                  "summary": "Create a minimal collection",
+                  "value": {
+                    "name": "quick-reasoning-check",
+                    "category": "reasoning",
+                    "benchmarks": [
+                      {
+                        "id": "arc_easy",
+                        "provider_id": "lm_evaluation_harness"
+                      }
+                    ]
+                  }
+                },
+                "MultiBenchmarkCollection": {
+                  "summary": "Create a multi-benchmark collection with per-benchmark thresholds",
+                  "value": {
+                    "name": "comprehensive-safety-gate",
+                    "category": "safety",
+                    "description": "Comprehensive safety gate combining multiple Garak scans",
+                    "tags": [
+                      "safety",
+                      "release-gate"
+                    ],
+                    "pass_criteria": {
+                      "threshold": 0.5
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "owasp_llm_top10",
+                        "provider_id": "garak",
+                        "weight": 0.4,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.3
+                        }
+                      },
+                      {
+                        "id": "quality",
+                        "provider_id": "garak",
+                        "weight": 0.3,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.3
+                        }
+                      },
+                      {
+                        "id": "intents",
+                        "provider_id": "garak",
+                        "weight": 0.3,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.3
+                        }
+                      }
+                    ]
+                  }
+                }
               }
             }
           },
@@ -782,6 +2108,60 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CollectionResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Newly created collection",
+                    "value": {
+                      "resource": {
+                        "id": "f6a7b8c9-0123-4567-def0-123456789abc",
+                        "tenant": "default",
+                        "created_at": "2026-02-01T09:00:00Z",
+                        "updated_at": "2026-02-01T09:00:00Z",
+                        "owner": "user@example.com"
+                      },
+                      "name": "release-gate-safety",
+                      "category": "safety",
+                      "description": "Release-gate collection combining reasoning and red-teaming benchmarks",
+                      "tags": [
+                        "release-gate",
+                        "safety"
+                      ],
+                      "pass_criteria": {
+                        "threshold": 0.5
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "arc_easy",
+                          "provider_id": "lm_evaluation_harness",
+                          "weight": 0.6,
+                          "primary_score": {
+                            "metric": "acc_norm",
+                            "lower_is_better": false
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.25
+                          },
+                          "parameters": {
+                            "num_fewshot": 0,
+                            "limit": 100
+                          }
+                        },
+                        {
+                          "id": "owasp_llm_top10",
+                          "provider_id": "garak",
+                          "weight": 0.4,
+                          "primary_score": {
+                            "metric": "attack_success_rate",
+                            "lower_is_better": true
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.3
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -827,6 +2207,55 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CollectionResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Safety evaluation collection with benchmarks",
+                    "value": {
+                      "resource": {
+                        "id": "e5f6a7b8-9012-3456-cdef-0123456789ab",
+                        "tenant": "default",
+                        "created_at": "2025-12-01T10:00:00Z",
+                        "updated_at": "2025-12-01T10:00:00Z"
+                      },
+                      "name": "llm-safety-suite",
+                      "category": "safety",
+                      "description": "Comprehensive safety evaluation combining reasoning accuracy and vulnerability scanning",
+                      "tags": [
+                        "safety",
+                        "nightly"
+                      ],
+                      "pass_criteria": {
+                        "threshold": 0.5
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "arc_easy",
+                          "provider_id": "lm_evaluation_harness",
+                          "weight": 0.6,
+                          "primary_score": {
+                            "metric": "acc_norm",
+                            "lower_is_better": false
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.25
+                          }
+                        },
+                        {
+                          "id": "owasp_llm_top10",
+                          "provider_id": "garak",
+                          "weight": 0.4,
+                          "primary_score": {
+                            "metric": "attack_success_rate",
+                            "lower_is_better": true
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.3
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -869,6 +2298,115 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CollectionConfig"
+              },
+              "examples": {
+                "request": {
+                  "summary": "Update collection to add a quality benchmark",
+                  "value": {
+                    "name": "llm-safety-suite",
+                    "category": "safety",
+                    "description": "Safety evaluation with reasoning, OWASP risks, and content quality",
+                    "tags": [
+                      "safety",
+                      "nightly",
+                      "updated"
+                    ],
+                    "pass_criteria": {
+                      "threshold": 0.5
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "arc_easy",
+                        "provider_id": "lm_evaluation_harness",
+                        "weight": 0.5,
+                        "primary_score": {
+                          "metric": "acc_norm",
+                          "lower_is_better": false
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.25
+                        }
+                      },
+                      {
+                        "id": "owasp_llm_top10",
+                        "provider_id": "garak",
+                        "weight": 0.3,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.3
+                        }
+                      },
+                      {
+                        "id": "quality",
+                        "provider_id": "garak",
+                        "weight": 0.2,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.3
+                        }
+                      }
+                    ]
+                  }
+                },
+                "UpdateWithDifferentProviders": {
+                  "summary": "Revise collection with benchmarks from multiple providers",
+                  "value": {
+                    "name": "llm-safety-suite",
+                    "category": "safety",
+                    "description": "Revised safety suite with lm-eval and Garak benchmarks",
+                    "tags": [
+                      "safety",
+                      "nightly"
+                    ],
+                    "pass_criteria": {
+                      "threshold": 0.5
+                    },
+                    "benchmarks": [
+                      {
+                        "id": "arc_easy",
+                        "provider_id": "lm_evaluation_harness",
+                        "weight": 0.4,
+                        "primary_score": {
+                          "metric": "acc_norm",
+                          "lower_is_better": false
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.25
+                        }
+                      },
+                      {
+                        "id": "blimp",
+                        "provider_id": "lm_evaluation_harness",
+                        "weight": 0.2,
+                        "primary_score": {
+                          "metric": "acc",
+                          "lower_is_better": false
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.25
+                        }
+                      },
+                      {
+                        "id": "owasp_llm_top10",
+                        "provider_id": "garak",
+                        "weight": 0.4,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.3
+                        }
+                      }
+                    ]
+                  }
+                }
               }
             }
           }
@@ -880,6 +2418,68 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CollectionResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Updated collection with three benchmarks",
+                    "value": {
+                      "resource": {
+                        "id": "e5f6a7b8-9012-3456-cdef-0123456789ab",
+                        "tenant": "default",
+                        "created_at": "2025-12-01T10:00:00Z",
+                        "updated_at": "2026-02-10T11:00:00Z"
+                      },
+                      "name": "llm-safety-suite",
+                      "category": "safety",
+                      "description": "Safety evaluation with reasoning, OWASP risks, and content quality",
+                      "tags": [
+                        "safety",
+                        "nightly",
+                        "updated"
+                      ],
+                      "pass_criteria": {
+                        "threshold": 0.5
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "arc_easy",
+                          "provider_id": "lm_evaluation_harness",
+                          "weight": 0.5,
+                          "primary_score": {
+                            "metric": "acc_norm",
+                            "lower_is_better": false
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.25
+                          }
+                        },
+                        {
+                          "id": "owasp_llm_top10",
+                          "provider_id": "garak",
+                          "weight": 0.3,
+                          "primary_score": {
+                            "metric": "attack_success_rate",
+                            "lower_is_better": true
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.3
+                          }
+                        },
+                        {
+                          "id": "quality",
+                          "provider_id": "garak",
+                          "weight": 0.2,
+                          "primary_score": {
+                            "metric": "attack_success_rate",
+                            "lower_is_better": true
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.3
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -927,6 +2527,63 @@
                 "items": {
                   "$ref": "#/components/schemas/PatchOperation"
                 }
+              },
+              "examples": {
+                "request": {
+                  "summary": "Raise the overall pass threshold",
+                  "value": [
+                    {
+                      "op": "replace",
+                      "path": "/pass_criteria/threshold",
+                      "value": 0.6
+                    },
+                    {
+                      "op": "replace",
+                      "path": "/description",
+                      "value": "Safety evaluation with stricter pass threshold"
+                    }
+                  ]
+                },
+                "ReplaceBenchmark": {
+                  "summary": "Replace a benchmark in the collection",
+                  "value": [
+                    {
+                      "op": "replace",
+                      "path": "/benchmarks/0",
+                      "value": {
+                        "id": "avid",
+                        "provider_id": "garak",
+                        "weight": 0.5,
+                        "primary_score": {
+                          "metric": "attack_success_rate",
+                          "lower_is_better": true
+                        },
+                        "pass_criteria": {
+                          "threshold": 0.3
+                        }
+                      }
+                    }
+                  ]
+                },
+                "UpdateNameAndTags": {
+                  "summary": "Rename collection and update tags",
+                  "value": [
+                    {
+                      "op": "replace",
+                      "path": "/name",
+                      "value": "llm-safety-suite-v2"
+                    },
+                    {
+                      "op": "replace",
+                      "path": "/tags",
+                      "value": [
+                        "safety",
+                        "nightly",
+                        "v2"
+                      ]
+                    }
+                  ]
+                }
               }
             }
           }
@@ -938,6 +2595,55 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CollectionResource"
+                },
+                "examples": {
+                  "response": {
+                    "summary": "Collection after raising the pass threshold",
+                    "value": {
+                      "resource": {
+                        "id": "e5f6a7b8-9012-3456-cdef-0123456789ab",
+                        "tenant": "default",
+                        "created_at": "2025-12-01T10:00:00Z",
+                        "updated_at": "2026-02-10T12:30:00Z"
+                      },
+                      "name": "llm-safety-suite",
+                      "category": "safety",
+                      "description": "Safety evaluation with stricter pass threshold",
+                      "tags": [
+                        "safety",
+                        "nightly"
+                      ],
+                      "pass_criteria": {
+                        "threshold": 0.6
+                      },
+                      "benchmarks": [
+                        {
+                          "id": "arc_easy",
+                          "provider_id": "lm_evaluation_harness",
+                          "weight": 0.6,
+                          "primary_score": {
+                            "metric": "acc_norm",
+                            "lower_is_better": false
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.25
+                          }
+                        },
+                        {
+                          "id": "owasp_llm_top10",
+                          "provider_id": "garak",
+                          "weight": 0.4,
+                          "primary_score": {
+                            "metric": "attack_success_rate",
+                            "lower_is_better": true
+                          },
+                          "pass_criteria": {
+                            "threshold": 0.3
+                          }
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -1004,32 +2710,16 @@
             "type": "string",
             "description": "Overall status (e.g. healthy, degraded)"
           },
-          "version": {
-            "type": "string",
-            "description": "Service version"
-          },
           "timestamp": {
             "type": "string",
             "format": "date-time",
             "description": "Server timestamp"
-          },
-          "components": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "object",
-              "additionalProperties": true
-            },
-            "description": "Per-component health"
-          },
-          "uptime": {
-            "type": "integer",
-            "description": "Uptime in nanoseconds (or use string for duration)"
-          },
-          "active_evaluations": {
-            "type": "integer",
-            "description": "Number of active evaluations"
           }
-        }
+        },
+        "required": [
+          "status",
+          "timestamp"
+        ]
       },
       "Error": {
         "type": "object",
@@ -1154,8 +2844,22 @@
           "message_code": {
             "type": "string",
             "description": "Machine-readable code"
+          },
+          "message_origin": {
+            "type": "string",
+            "description": "Origin of the message",
+            "enum": [
+              "server",
+              "runtime",
+              "adapter",
+              "sdk"
+            ]
           }
-        }
+        },
+        "required": [
+          "message",
+          "message_code"
+        ]
       },
       "EvaluationJobState": {
         "type": "object",
@@ -1184,6 +2888,18 @@
         ],
         "description": "Evaluation or benchmark state"
       },
+      "JobPhase": {
+        "type": "string",
+        "description": "Current execution phase of the benchmark",
+        "enum": [
+          "initializing",
+          "loading_data",
+          "running_evaluation",
+          "post_processing",
+          "persisting_artifacts",
+          "completed"
+        ]
+      },
       "BenchmarkStatus": {
         "type": "object",
         "description": "Status of an individual benchmark in an evaluation",
@@ -1203,7 +2919,13 @@
           "status": {
             "$ref": "#/components/schemas/State"
           },
+          "phase": {
+            "$ref": "#/components/schemas/JobPhase"
+          },
           "error_message": {
+            "$ref": "#/components/schemas/MessageInfo"
+          },
+          "warning_message": {
             "$ref": "#/components/schemas/MessageInfo"
           },
           "started_at": {
@@ -1238,6 +2960,33 @@
             }
           }
         ]
+      },
+      "MetricSchema": {
+        "type": "object",
+        "description": "One entry in metrics_schema that names a metric and its result type.",
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Metric name that also appears as a key in the metrics map.",
+            "example": "acc"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "numeric",
+              "categorical",
+              "array_ordered",
+              "array_unordered",
+              "time_series"
+            ],
+            "description": "Result type for this metric. One of numeric, categorical, array_ordered, array_unordered, or time_series.\n",
+            "example": "numeric"
+          }
+        }
       },
       "BenchmarkTest": {
         "type": "object",
@@ -1278,7 +3027,38 @@
           "metrics": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Metric name to value"
+            "description": "Metrics produced by evaluating the model on this benchmark, keyed by metric name. Each value may be a scalar, list, or object.\n",
+            "example": {
+              "acc": 0.691,
+              "acc_norm": 0.637,
+              "acc_stderr": 0.009
+            }
+          },
+          "metrics_schema": {
+            "type": "array",
+            "description": "Metadata describing how each metric in metrics should be interpreted. Each entry names a metric key and its result type. Metrics without an entry default to numeric.\n",
+            "example": [
+              {
+                "name": "acc",
+                "type": "numeric"
+              },
+              {
+                "name": "acc_norm",
+                "type": "numeric"
+              },
+              {
+                "name": "acc_stderr",
+                "type": "numeric"
+              }
+            ],
+            "items": {
+              "$ref": "#/components/schemas/MetricSchema"
+            }
+          },
+          "additional_info": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Additional benchmark information"
           },
           "artifacts": {
             "type": "object",
@@ -1354,26 +3134,25 @@
         "type": "object",
         "description": "Model specification for evaluation requests",
         "required": [
-          "url",
           "name"
         ],
         "properties": {
-          "url": {
-            "type": "string",
-            "description": "Model URL"
-          },
           "name": {
             "type": "string",
-            "description": "Model name"
+            "description": "The model name.\n"
+          },
+          "url": {
+            "type": "string",
+            "description": "The model URL.\n\nNote that if `pre_recorded_data` is set for all `test_data_ref.type`\nin the `benchmarks` section then `url` will not be `required` for the job run,\nin all other cases a `url` is required.\n"
           },
           "parameters": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Model specific parameters"
+            "description": "The model specific parameters.\n"
           },
           "auth": {
             "$ref": "#/components/schemas/ModelAuth",
-            "description": "The model authentication configuration"
+            "description": "The model authentication configuration.\n"
           }
         }
       },
@@ -1403,7 +3182,7 @@
           },
           "model": {
             "$ref": "#/components/schemas/ModelRef",
-            "description": "The model to evaluate.\n"
+            "description": "The model to evaluate, or the model that was used to generate the pre-recorded data.\n"
           }
         }
       },
@@ -1437,13 +3216,115 @@
       },
       "PassCriteria": {
         "type": "object",
-        "description": "Pass/fail threshold criteria",
+        "description": "Pass/fail threshold criteria.",
         "properties": {
           "threshold": {
             "type": "number",
             "format": "float",
-            "default": 0,
-            "description": "Threshold value"
+            "description": "Threshold value."
+          }
+        },
+        "required": [
+          "threshold"
+        ]
+      },
+      "QueueConfig": {
+        "type": "object",
+        "title": "QueueConfig",
+        "description": "Optional workload scheduling queue under a benchmark's or evaluation's direct `hardware_config.queue` (e.g. Kueue LocalQueue), or the deprecated top-level `evaluation.queue` field. Prefer `benchmark.hardware_config` or `evaluation.hardware_config`. Precedence at job scheduling time (highest first): queue-backed HardwareProfile; then `hardware_config.queue` (benchmark, else evaluation-level fallback); then deprecated `evaluation.queue`.\n",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "kueue"
+            ],
+            "default": "kueue",
+            "description": "Queue integration to use. When omitted, the server behaves as if `kueue` was set. Only `kueue` is supported today.\n"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+            "description": "Queue resource name (for Kueue, the LocalQueue name). Must conform to RFC 1123 DNS label naming (lowercase letters, digits, and internal hyphens; max 63 characters). Set on the Job as label `kueue.x-k8s.io/queue-name`.\n"
+          }
+        }
+      },
+      "HardwareResourceQuantity": {
+        "type": "object",
+        "title": "HardwareResourceQuantity",
+        "description": "Optional Kubernetes CPU or memory request and limit quantities for a benchmark's direct `hardware_config` override.\n",
+        "properties": {
+          "request": {
+            "type": "string",
+            "description": "Kubernetes resource request quantity (for example `1`, `250m`, or `1Gi`).\n",
+            "examples": [
+              "1",
+              "250m",
+              "1Gi"
+            ]
+          },
+          "limit": {
+            "type": "string",
+            "description": "Kubernetes resource limit quantity (for example `2`, `1`, or `2Gi`).\n",
+            "examples": [
+              "2",
+              "1",
+              "2Gi"
+            ]
+          }
+        }
+      },
+      "HardwareGPUConfig": {
+        "type": "object",
+        "title": "HardwareGPUConfig",
+        "description": "Optional GPU resource override for a benchmark's direct `hardware_config`. Kubernetes sets GPU requests and limits to the same value (`count`).\n",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Kubernetes extended resource name (for example `nvidia.com/gpu` or `amd.com/gpu`).\n",
+            "examples": [
+              "nvidia.com/gpu"
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Number of GPU units to request on the evaluation Job. Applied as both request and limit.\n",
+            "examples": [
+              1
+            ]
+          }
+        }
+      },
+      "BenchmarkHardwareConfig": {
+        "type": "object",
+        "title": "BenchmarkHardwareConfig",
+        "description": "Optional per-benchmark hardware override for Kubernetes runtimes.\nTwo mutually exclusive modes:\n- **Profile mode:** set `hardware_profile_name` to fetch a named OpenDataHub\n  `HardwareProfile` custom resource and apply its CPU, memory, and GPU resource\n  values plus optional scheduling (`spec.scheduling`) to the evaluation Job.\n  Node scheduling applies `nodeSelector` and `tolerations`; Queue scheduling\n  applies the Kueue LocalQueue name and optional priority class. When\n  `hardware_profile_name` is set, `queue`, `cpu`, `memory`, and `gpu` must not\n  be present — the request is rejected. Disabled profiles\n  (`opendatahub.io/disabled: \"true\"`) are rejected on create.\n\n- **Direct mode:** omit `hardware_profile_name` and set `queue`, `cpu`,\n  `memory`, and/or `gpu` directly. Values missing from these fields fall back\n  to the provider `runtime.k8s` configuration (and built-in defaults when those\n  are unset).\n",
+        "properties": {
+          "hardware_profile_name": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+            "description": "Name of the OpenDataHub `HardwareProfile` custom resource (`hardwareprofiles.infrastructure.opendatahub.io`) in the platform namespace (`EVALHUB_HARDWARE_PROFILES_NAMESPACE`, typically `opendatahub` or `redhat-ods-applications`). Must conform to RFC 1123 DNS label naming (lowercase letters, digits, and internal hyphens; max 63 characters). Mutually exclusive with `queue`, `cpu`, `memory`, and `gpu`.\n",
+            "examples": [
+              "default-profile",
+              "gpu-profile-v1"
+            ]
+          },
+          "queue": {
+            "$ref": "#/components/schemas/QueueConfig"
+          },
+          "cpu": {
+            "$ref": "#/components/schemas/HardwareResourceQuantity"
+          },
+          "memory": {
+            "$ref": "#/components/schemas/HardwareResourceQuantity"
+          },
+          "gpu": {
+            "$ref": "#/components/schemas/HardwareGPUConfig"
           }
         }
       },
@@ -1475,21 +3356,146 @@
           "secret_ref": "my-s3-connection-secret"
         }
       },
-      "TestDataRef": {
+      "TestDataRefResolvedSHA": {
+        "type": "string",
+        "readOnly": true,
+        "description": "Resolved content identity for the test data source (e.g. git commit SHA).\nServer-populated after the evaluation run for reproducibility of the exact data\nstate used. Not set on job submission.\n",
+        "example": "a3f9c12e8b4d6f1c2e9a7b3d5f0e8c4a2b6d9e1f"
+      },
+      "TestDataRefType": {
+        "type": "string",
+        "description": "The type of test data being referenced, the default is `data_set` if not specified. The `model` section remains required for all job runs; however, if `pre_recorded_data` is set for all benchmarks then `model.url` may be omitted.\n",
+        "enum": [
+          "data_set",
+          "pre_recorded_data"
+        ],
+        "default": "data_set"
+      },
+      "TestDataRefPVC": {
         "type": "object",
-        "description": "Reference to external test data for a benchmark.\n\nWhen the evaluation runs as a **Kubernetes Job**, setting `s3` makes Eval Hub schedule\nan **init container** on the evaluation job pod before the adapter runs. That init container:\n\n- Reads **`bucket`**, **`key`**, and **`secret_ref`** from the job spec (same JSON\n  mounted into the pod).\n- Uses credentials from the Kubernetes **Secret** named by **`secret_ref`**\n  (read-only mount; typical sources include an ODH/RHOAI S3 connection Secret).\n- Lists and downloads all objects under the **`key`** prefix into a shared\n  **`emptyDir`** volume at **`/test_data`**, preserving relative paths.\n- Exits; the **adapter container** mounts `/test_data` and reads the files.\n\nDo not put credentials in the Eval Hub API request body; only reference an existing\nSecret via **`secret_ref`**.\n",
+        "description": "PersistentVolumeClaim (PVC) test data. Only applies when Eval Hub runs the benchmark as a\n**Kubernetes Job** (cluster execution). It does not apply to local-only evaluation runs.\n\nThe PVC is mounted **read-only** directly into the evaluation container at **`/test_data`**.\nNo init container is scheduled — the data must already reside on the PVC before job submission.\n\n**Requirements:**\n- The PersistentVolumeClaim named by **`claim_name`** must already exist in the **same namespace**\n  as the evaluation job.\n- Eval Hub does not create, provision, or manage the PVC — this is the tenant's responsibility.\n- The evaluation adapter reads data from `/test_data` identically to S3-backed jobs.\n",
         "required": [
-          "s3"
+          "claim_name"
         ],
         "properties": {
-          "s3": {
-            "$ref": "#/components/schemas/TestDataRefS3"
+          "claim_name": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+            "description": "Name of the PersistentVolumeClaim in the evaluation job namespace (same as Kubernetes\n`PersistentVolumeClaimVolumeSource.claimName`). Must be a valid RFC 1123 DNS label\n(lowercase letters, digits, and internal hyphens; max 63 characters).\n"
+          },
+          "sub_path": {
+            "type": "string",
+            "description": "Optional path within the PVC to mount at `/test_data` instead of the PVC root.\nUseful when a single PVC contains data for multiple benchmarks in separate directories.\n"
           }
+        },
+        "example": {
+          "claim_name": "eval-datasets-pvc",
+          "sub_path": "benchmark-a/v1"
         }
       },
-      "BenchmarkConfig": {
+      "TestDataRefGit": {
         "type": "object",
-        "description": "Reference to a benchmark in a collection or evaluation",
+        "description": "Git repository test data. Only applies when Eval Hub runs the benchmark as a\n**Kubernetes Job** (cluster execution). It does not apply to local-only evaluation runs.\n\nThe repository is cloned and checked out at **`ref`** into **`/test_data`** before\nthe adapter runs. If **`sub_path`** is provided, only that subdirectory is exposed.\n\nThe resolved commit SHA is recorded as **`resolved_sha`** on the parent\n**`test_data_ref`** object on the evaluation job response, providing commit-level\nreproducibility.\n\n**Public repositories** — omit `secret_ref`; the repository may be cloned over\nHTTP or HTTPS without credentials.\n\n**Private repositories** — supply a **`secret_ref`** and an **`https://`** URL\npointing to a Kubernetes Secret of type `kubernetes.io/basic-auth` in the same\nnamespace as the evaluation job:\n\n```yaml\napiVersion: v1\nkind: Secret\nmetadata:\n  name: my-git-credentials\ntype: kubernetes.io/basic-auth\nstringData:\n  username: my-username\n  password: ghp_xxxxxxxxxxxx  # Personal Access Token or password\n```\n\nDo not put credentials in the Eval Hub API request body; only reference an existing\nSecret via **`secret_ref`**.\n",
+        "required": [
+          "url",
+          "ref"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "HTTP(S) URL of the git repository to clone. SSH URLs are not supported.\nPlain `http://` is allowed only for unauthenticated clones; when **`secret_ref`**\nis set the URL must use **`https://`**.\n",
+            "example": "https://github.com/my-org/my-eval-datasets.git"
+          },
+          "ref": {
+            "type": "string",
+            "description": "Git ref to check out — a branch name, tag name, or full commit SHA.\nThe init container resolves whichever type is provided; no `type` field is needed.\n\n- **Branch**: `main`, `feat/my-branch`\n- **Tag**: `v1.2.0`, `release-3.6`\n- **Commit SHA**: `a3f9c12e8b...` (7–40 hex characters)\n",
+            "example": "main"
+          },
+          "sub_path": {
+            "type": "string",
+            "description": "Optional path within the cloned repository to mount at `/test_data` instead of\nthe repository root. Useful when the repository contains data for multiple\nbenchmarks in separate directories.\n",
+            "example": "datasets/lm-eval"
+          },
+          "secret_ref": {
+            "type": "string",
+            "description": "Name of a Kubernetes **`Secret`** of type `kubernetes.io/basic-auth` in the\nevaluation job namespace, mounted read-only into the git-clone init container.\nOmit for public repositories.\n",
+            "example": "my-git-credentials"
+          }
+        },
+        "example": {
+          "url": "https://github.com/my-org/my-eval-datasets.git",
+          "ref": "main",
+          "sub_path": "datasets/lm-eval",
+          "secret_ref": "my-git-credentials"
+        }
+      },
+      "TestDataRef": {
+        "type": "object",
+        "description": "Reference to external test data for a benchmark. Exactly one of `s3`, `pvc`, or `git` must be set.\n\n**`s3`** — When the evaluation runs as a **Kubernetes Job**, Eval Hub schedules an\n**init container** on the evaluation job pod before the adapter runs. That init container:\n\n- Reads **`bucket`**, **`key`**, and **`secret_ref`** from the job spec (same JSON\n  mounted into the pod).\n- Uses credentials from the Kubernetes **Secret** named by **`secret_ref`**\n  (read-only mount; typical sources include an ODH/RHOAI S3 connection Secret).\n- Lists and downloads all objects under the **`key`** prefix into a shared\n  **`emptyDir`** volume at **`/test_data`**, preserving relative paths.\n- Exits; the **adapter container** mounts `/test_data` and reads the files.\n\n**`pvc`** — The PersistentVolumeClaim is mounted **read-only** directly into the evaluation\ncontainer at **`/test_data`**. No init container is used; the PVC must already contain the\ndata and must exist in the same namespace as the evaluation job.\n\n**`git`** — The specified repository is cloned and checked out at the given ref into\n**`/test_data`** before the adapter runs. The resolved commit SHA is recorded as\n**`resolved_sha`** on this object on the evaluation job for reproducibility.\n\nDo not put credentials in the Eval Hub API request body; only reference an existing\nSecret via **`secret_ref`** (for S3 or git).\n",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "s3": {
+                "$ref": "#/components/schemas/TestDataRefS3"
+              },
+              "resolved_sha": {
+                "$ref": "#/components/schemas/TestDataRefResolvedSHA"
+              },
+              "type": {
+                "$ref": "#/components/schemas/TestDataRefType"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "s3"
+            ],
+            "title": "S3"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "pvc": {
+                "$ref": "#/components/schemas/TestDataRefPVC"
+              },
+              "resolved_sha": {
+                "$ref": "#/components/schemas/TestDataRefResolvedSHA"
+              },
+              "type": {
+                "$ref": "#/components/schemas/TestDataRefType"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "pvc"
+            ],
+            "title": "PVC"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "git": {
+                "$ref": "#/components/schemas/TestDataRefGit"
+              },
+              "resolved_sha": {
+                "$ref": "#/components/schemas/TestDataRefResolvedSHA"
+              },
+              "type": {
+                "$ref": "#/components/schemas/TestDataRefType"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "git"
+            ],
+            "title": "Git"
+          }
+        ]
+      },
+      "EvaluationBenchmarkConfig": {
+        "type": "object",
+        "description": "Reference to a benchmark in an evaluation job (top-level benchmarks or collection override list).\nDoes not include a URL; URLs appear only on collection benchmark entries.\n",
         "allOf": [
           {
             "$ref": "#/components/schemas/Ref"
@@ -1502,14 +3508,13 @@
             "properties": {
               "provider_id": {
                 "type": "string",
-                "description": "Evaluation provider ID"
+                "description": "Evaluation provider ID."
               },
               "weight": {
                 "type": "number",
                 "format": "float",
                 "minimum": 0,
-                "maximum": 1,
-                "description": "Weight of this benchmark"
+                "description": "Weight of this benchmark."
               },
               "primary_score": {
                 "$ref": "#/components/schemas/PrimaryScore"
@@ -1517,18 +3522,34 @@
               "pass_criteria": {
                 "$ref": "#/components/schemas/PassCriteria"
               },
+              "hardware_config": {
+                "$ref": "#/components/schemas/BenchmarkHardwareConfig",
+                "description": "Optional hardware profile override for this benchmark. Kubernetes runtimes\nonly; ignored by local runtimes.\n"
+              },
               "parameters": {
                 "type": "object",
                 "additionalProperties": true,
-                "description": "Benchmark specific parameters"
+                "description": "Benchmark specific parameters."
               },
               "test_data_ref": {
                 "$ref": "#/components/schemas/TestDataRef",
-                "description": "Optional external test data (e.g. **S3**). For **Kubernetes Job** runs, may\ntrigger a pre-run init container that downloads files to **`/test_data`** for\nthe adapter. Omit if the benchmark does not need mounted files.\n"
+                "description": "Optional external test data mounted at **`/test_data`** for **Kubernetes Job** runs.\nSet **`s3`** to download objects via a pre-run init container, **`pvc`** to mount\nan existing PersistentVolumeClaim read-only with no init container, or **`git`**\nto clone a repository via a pre-run init container. Omit if the benchmark does\nnot need mounted files.\n"
               }
             }
           }
         ]
+      },
+      "PassCriteriaWithDefault": {
+        "type": "object",
+        "description": "Pass/fail threshold criteria.",
+        "properties": {
+          "threshold": {
+            "type": "number",
+            "format": "float",
+            "description": "Threshold value.",
+            "default": 0.5
+          }
+        }
       },
       "ExperimentTag": {
         "type": "object",
@@ -1664,10 +3685,6 @@
         "title": "EvaluationJobConfigCommon2",
         "description": "The evaluation job request configuration.\n",
         "properties": {
-          "pass_criteria": {
-            "$ref": "#/components/schemas/PassCriteria",
-            "description": "The overall pass criteria for the evaluation job.\n"
-          },
           "experiment": {
             "$ref": "#/components/schemas/ExperimentConfig",
             "description": "The MLFlow experiment configuration. When provided, the evaluation job will be tracked in MLFlow.\n"
@@ -1675,6 +3692,15 @@
           "exports": {
             "$ref": "#/components/schemas/EvaluationExports",
             "description": "Optional exports configuration for the evaluation job. When provided, the evaluation job results will be exported to the specified location.\n"
+          },
+          "hardware_config": {
+            "$ref": "#/components/schemas/BenchmarkHardwareConfig",
+            "description": "Optional evaluation-level hardware override for Kubernetes-backed jobs. Applied as a fallback for every benchmark that does not specify its own `hardware_config`. Prefer per-benchmark `hardware_config` when individual benchmarks need different hardware. When neither is set, the deprecated top-level `queue` field may still supply a scheduling queue.\n"
+          },
+          "queue": {
+            "$ref": "#/components/schemas/QueueConfig",
+            "deprecated": true,
+            "description": "Deprecated. Prefer `benchmark.hardware_config` or evaluation-level `hardware_config` instead. This field will be discontinued in a future release. Retained for backward compatibility: when neither `benchmark.hardware_config` nor evaluation `hardware_config` is set, this queue is applied to scheduled jobs. When a benchmark references a queue-backed HardwareProfile (or sets `hardware_config.queue`), that configuration takes precedence over this field.\n"
           },
           "custom": {
             "type": "object",
@@ -1697,9 +3723,13 @@
               "benchmarks": {
                 "type": "array",
                 "items": {
-                  "$ref": "#/components/schemas/BenchmarkConfig"
+                  "$ref": "#/components/schemas/EvaluationBenchmarkConfig"
                 },
                 "description": "The evaluation benchmarks to run.\n"
+              },
+              "pass_criteria": {
+                "$ref": "#/components/schemas/PassCriteriaWithDefault",
+                "description": "The overall pass criteria for the evaluation job.\n"
               }
             }
           },
@@ -1723,7 +3753,7 @@
           "benchmarks": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/BenchmarkConfig"
+              "$ref": "#/components/schemas/EvaluationBenchmarkConfig"
             },
             "description": "The benchmarks supported by this collection. If a benchmark is specified but is not supported by the collection, the evaluation job will fail. This is needed in order to allow overriding the collection benchmarks for a specific evaluation job.\n"
           }
@@ -1742,6 +3772,10 @@
             "properties": {
               "collection": {
                 "$ref": "#/components/schemas/CollectionRef"
+              },
+              "pass_criteria": {
+                "$ref": "#/components/schemas/PassCriteria",
+                "description": "The overall pass criteria for the evaluation job.\nIf this is not set then the collection pass criteria will be used.\n"
               }
             }
           },
@@ -1818,6 +3852,92 @@
           }
         ]
       },
+      "AgentMetadata": {
+        "type": "object",
+        "description": "Metadata for AI agent discoverability and operational guidance",
+        "properties": {
+          "evaluates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Semantic tags describing what this provider measures"
+          },
+          "recommended_when": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Natural-language conditions for agent recommendation"
+          },
+          "target_type": {
+            "type": "string",
+            "enum": [
+              "model",
+              "agent",
+              "inference_server"
+            ],
+            "description": "What kind of target this provider evaluates"
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Concise description optimised for agent tool listings"
+          },
+          "complements": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Provider IDs that pair well with this one"
+          },
+          "hints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Free-form operational guidance for agents constructing job requests"
+          },
+          "result_interpretation": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Guidance for interpreting evaluation results"
+          }
+        }
+      },
+      "GPUConfig": {
+        "type": "object",
+        "title": "GPUConfig",
+        "description": "GPU resources required by a Kubernetes provider adapter. Omit the parent `gpu` field on `K8sRuntime` for CPU-only adapters. Kubernetes sets GPU requests and limits to the same value (`count`). When `gpu` is omitted or `count` is 0, the evaluation runs without GPU requests.\n",
+        "properties": {
+          "resource": {
+            "type": "string",
+            "description": "Kubernetes extended resource name (for example `nvidia.com/gpu` or `amd.com/gpu`). When omitted, no specific GPU resource is requested in the pod spec; node selection may be governed by Kueue ResourceFlavors or cluster defaults.\n",
+            "examples": [
+              "nvidia.com/gpu"
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Number of GPU units to request. Must be at least 1 when `gpu` is specified.\n"
+          },
+          "node_selector": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional node label key/value pairs added to the evaluation pod to target a GPU model or node pool (for example `nvidia.com/gpu.product: NVIDIA-H100-SXM5-80GB`). Ignored when a HardwareProfile with Queue scheduling is applied; in that case Kueue ResourceFlavors govern node selection. Overridden when a HardwareProfile with Node scheduling provides its own nodeSelector.\n",
+            "examples": [
+              {
+                "nvidia.com/gpu.product": "NVIDIA-H100-SXM5-80GB"
+              }
+            ]
+          }
+        }
+      },
       "EnvVar": {
         "type": "object",
         "description": "Environment variable for job configuration",
@@ -1867,12 +3987,24 @@
             "type": "string",
             "description": "Memory limit (e.g. 2Gi)"
           },
+          "gpu": {
+            "$ref": "#/components/schemas/GPUConfig",
+            "description": "GPU resource requirement for this adapter. Omit for CPU-only adapters; existing providers without this field are unchanged.\n"
+          },
           "env": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/EnvVar"
             },
             "description": "Environment variables for the job"
+          },
+          "image_pull_policy": {
+            "type": "string",
+            "enum": [
+              "if_not_present",
+              "always"
+            ],
+            "description": "When the adapter container image is pulled. API values are if_not_present (default when omitted) or always. EvalHub maps these to the Kubernetes imagePullPolicy values IfNotPresent and Always on the adapter container only. Custom providers may set always during development to pick up fresh image tags. Sidecar and init containers are not configurable and always use the Kubernetes IfNotPresent policy.\n"
           }
         },
         "required": [
@@ -1914,6 +4046,41 @@
           }
         }
       },
+      "ScoreRange": {
+        "type": "object",
+        "description": "A score range with its interpretation",
+        "properties": {
+          "range": {
+            "type": "string",
+            "description": "Score range (e.g. \"0.0-0.25\")"
+          },
+          "meaning": {
+            "type": "string",
+            "description": "What scores in this range indicate"
+          }
+        },
+        "required": [
+          "range",
+          "meaning"
+        ]
+      },
+      "BenchmarkAgentMetadata": {
+        "type": "object",
+        "description": "Benchmark-level agent guidance (overrides provider defaults)",
+        "properties": {
+          "result_interpretation": {
+            "type": "string",
+            "description": "How to read results for this specific benchmark"
+          },
+          "score_ranges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScoreRange"
+            },
+            "description": "Score ranges with their interpretations for this benchmark"
+          }
+        }
+      },
       "BenchmarkResource": {
         "type": "object",
         "description": "Benchmark specification (from a provider)",
@@ -1921,6 +4088,10 @@
           "id": {
             "type": "string",
             "description": "Benchmark ID"
+          },
+          "url": {
+            "type": "string",
+            "description": "Optional documentation or info URL for this benchmark (from provider config)."
           },
           "name": {
             "type": "string",
@@ -1961,6 +4132,10 @@
           },
           "pass_criteria": {
             "$ref": "#/components/schemas/PassCriteria"
+          },
+          "agent": {
+            "$ref": "#/components/schemas/BenchmarkAgentMetadata",
+            "description": "Agent discoverability metadata for this benchmark"
           }
         }
       },
@@ -1986,6 +4161,10 @@
               "type": "string"
             },
             "description": "Provider tags"
+          },
+          "agent": {
+            "$ref": "#/components/schemas/AgentMetadata",
+            "description": "Agent discoverability metadata for this provider"
           },
           "runtime": {
             "$ref": "#/components/schemas/Runtime",
@@ -2080,44 +4259,90 @@
           "path"
         ]
       },
+      "CollectionBenchmarkConfig": {
+        "type": "object",
+        "description": "Reference to a benchmark in a collection (create, update, list, or get collection).\nThe **url** field is set by the server from the provider definition when a collection is created (POST), fully replaced (PUT), or when a whole benchmark array element is added or replaced via PATCH (paths `/benchmarks/<index>` or `/benchmarks/-`), then stored and returned on list/get; omitted when unknown. Field-level benchmark patches (e.g. `/benchmarks/0/id`) do not trigger this. It is not used on evaluation jobs.\n",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Ref"
+          },
+          {
+            "type": "object",
+            "required": [
+              "provider_id"
+            ],
+            "properties": {
+              "provider_id": {
+                "type": "string",
+                "description": "Evaluation provider ID."
+              },
+              "url": {
+                "type": "string",
+                "description": "Benchmark URL from the provider definition (persisted on create, full collection replace, or whole-benchmark PATCH; omitted when unknown)."
+              },
+              "weight": {
+                "type": "number",
+                "format": "float",
+                "minimum": 0,
+                "description": "Weight of this benchmark."
+              },
+              "primary_score": {
+                "$ref": "#/components/schemas/PrimaryScore"
+              },
+              "pass_criteria": {
+                "$ref": "#/components/schemas/PassCriteria"
+              },
+              "parameters": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Benchmark specific parameters."
+              },
+              "test_data_ref": {
+                "$ref": "#/components/schemas/TestDataRef",
+                "description": "Optional external test data mounted at **`/test_data`** for **Kubernetes Job** runs.\nSet **`s3`** to download objects via a pre-run init container, **`pvc`** to mount\nan existing PersistentVolumeClaim read-only with no init container, or **`git`**\nto clone a repository via a pre-run init container. Omit if the benchmark does\nnot need mounted files.\n"
+              }
+            }
+          }
+        ]
+      },
       "CollectionConfig": {
         "type": "object",
-        "description": "Request to create or update a collection",
+        "description": "Request to create or update a collection.",
         "properties": {
           "name": {
             "type": "string",
-            "description": "Collection name"
+            "description": "Collection name."
           },
           "category": {
             "type": "string",
-            "description": "Collection category"
+            "description": "Collection category."
           },
           "description": {
             "type": "string",
-            "description": "Optional description"
+            "description": "Optional description."
           },
           "tags": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Tags"
+            "description": "Tags."
           },
           "custom": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Custom key-value data"
+            "description": "Custom key-value data."
           },
           "pass_criteria": {
             "$ref": "#/components/schemas/PassCriteria",
-            "description": "Pass criteria for the collection"
+            "description": "Pass criteria for the collection."
           },
           "benchmarks": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/BenchmarkConfig"
+              "$ref": "#/components/schemas/CollectionBenchmarkConfig"
             },
-            "description": "Benchmarks in the collection"
+            "description": "Benchmarks in the collection."
           }
         },
         "required": [
@@ -2167,6 +4392,14 @@
       }
     },
     "examples": {
+      "NotFoundError": {
+        "summary": "Not found error with status code 404",
+        "value": {
+          "message": "The resource was not found.",
+          "message_code": "not_found",
+          "trace": "b12692e1-8582-4628-88ca-7a13fefb73e2"
+        }
+      },
       "BadRequestError": {
         "summary": "Bad request error with status code 400",
         "value": {
@@ -2191,14 +4424,6 @@
           "trace": "b12692e1-8582-4628-88ca-7a13fefb73e2"
         }
       },
-      "NotFoundError": {
-        "summary": "Not found error with status code 404",
-        "value": {
-          "message": "The resource was not found.",
-          "message_code": "not_found",
-          "trace": "b12692e1-8582-4628-88ca-7a13fefb73e2"
-        }
-      },
       "ConflictError": {
         "summary": "Conflict error with status code 409",
         "value": {
@@ -2209,6 +4434,21 @@
       }
     },
     "responses": {
+      "NotFound": {
+        "description": "Not Found",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "examples": {
+              "NotFoundError": {
+                "$ref": "#/components/examples/NotFoundError"
+              }
+            }
+          }
+        }
+      },
       "BadRequest": {
         "description": "Bad Request",
         "content": {
@@ -2249,21 +4489,6 @@
             "examples": {
               "AuthorizationError": {
                 "$ref": "#/components/examples/AuthorizationError"
-              }
-            }
-          }
-        }
-      },
-      "NotFound": {
-        "description": "Not Found",
-        "content": {
-          "application/json": {
-            "schema": {
-              "$ref": "#/components/schemas/Error"
-            },
-            "examples": {
-              "NotFoundError": {
-                "$ref": "#/components/examples/NotFoundError"
               }
             }
           }

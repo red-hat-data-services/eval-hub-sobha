@@ -3,24 +3,42 @@ package k8s
 // Helper wrapper around the Kubernetes clientset.
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/tools/record"
 )
 
 // KubernetesHelper wraps the Kubernetes client-go client and exposes methods to interact with the cluster.
 // Keeping this abstraction in one place allows all call sites to stay unchanged if we switch
 // to a different underlying Kubernetes client implementation.
 type KubernetesHelper struct {
-	clientset kubernetes.Interface
+	clientset     kubernetes.Interface
+	dynamicClient dynamic.Interface
+	recorder      record.EventRecorder
+	broadcaster   record.EventBroadcaster
 }
 
-func NewKubernetesClient() (*kubernetes.Clientset, error) {
+var hardwareProfileGVR = schema.GroupVersionResource{
+	Group:    hardwareProfileAPIGroup,
+	Version:  hardwareProfileAPIVersion,
+	Resource: hardwareProfileResource,
+}
+
+func loadKubernetesConfig() (*rest.Config, error) {
 	config, err := rest.InClusterConfig()
 	if err != nil {
 		loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
@@ -33,24 +51,76 @@ func NewKubernetesClient() (*kubernetes.Clientset, error) {
 			return nil, err
 		}
 	}
+	return config, nil
+}
+
+// NewKubernetesHelper builds a Kubernetes client (in-cluster config, then default kubeconfig)
+// and returns a KubernetesHelper.
+func NewKubernetesHelper() (*KubernetesHelper, error) {
+	config, err := loadKubernetesConfig()
+	if err != nil {
+		return nil, err
+	}
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		return nil, err
 	}
-	return clientset, nil
-}
-
-// NewKubernetesHelper builds a Kubernetes client (in-cluster config, then default kubeconfig)
-// and returns a KubernetesHelper. Call this when LocalMode is false.
-func NewKubernetesHelper() (*KubernetesHelper, error) {
-
-	clientset, err := NewKubernetesClient()
+	dynamicClient, err := dynamic.NewForConfig(config)
 	if err != nil {
 		return nil, err
 	}
+	broadcaster := record.NewBroadcaster()
+	broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: clientset.CoreV1().Events("")})
+	recorder := broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "evalhub-server"})
 	return &KubernetesHelper{
-		clientset: clientset,
+		clientset:     clientset,
+		dynamicClient: dynamicClient,
+		recorder:      recorder,
+		broadcaster:   broadcaster,
 	}, nil
+}
+
+// Close shuts down the event broadcaster, stopping its background goroutines.
+// It should be called when the helper is no longer needed.
+func (h *KubernetesHelper) Close() error {
+	if h.broadcaster != nil {
+		h.broadcaster.Shutdown()
+	}
+	return nil
+}
+
+// NewKubernetesHelperWithClientset returns a helper backed by the given clientset.
+// It is intended for unit tests that need deterministic Kubernetes API behavior.
+func NewKubernetesHelperWithClientset(clientset kubernetes.Interface) *KubernetesHelper {
+	return &KubernetesHelper{clientset: clientset}
+}
+
+// NewKubernetesHelperWithRecorder returns a helper backed by the given clientset and recorder.
+// It is intended for unit tests that need to assert on emitted Kubernetes Events.
+func NewKubernetesHelperWithRecorder(clientset kubernetes.Interface, recorder record.EventRecorder) *KubernetesHelper {
+	return &KubernetesHelper{clientset: clientset, recorder: recorder}
+}
+
+// GetHardwareProfile fetches a HardwareProfile custom resource by name in the given namespace.
+func (h *KubernetesHelper) GetHardwareProfile(ctx context.Context, namespace, name string) (*unstructured.Unstructured, error) {
+	if namespace == "" || name == "" {
+		return nil, fmt.Errorf("namespace and name are required")
+	}
+	if h.dynamicClient == nil {
+		return nil, fmt.Errorf("dynamic kubernetes client is not configured")
+	}
+	return h.dynamicClient.Resource(hardwareProfileGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
+// DeleteHardwareProfile deletes a HardwareProfile custom resource by name in the given namespace.
+func (h *KubernetesHelper) DeleteHardwareProfile(ctx context.Context, namespace, name string) error {
+	if namespace == "" || name == "" {
+		return fmt.Errorf("namespace and name are required")
+	}
+	if h.dynamicClient == nil {
+		return fmt.Errorf("dynamic kubernetes client is not configured")
+	}
+	return h.dynamicClient.Resource(hardwareProfileGVR).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
 }
 
 // CreateConfigMap creates a ConfigMap in the given namespace.
@@ -74,10 +144,10 @@ func (h *KubernetesHelper) CreateConfigMap(
 	}
 	if opts != nil {
 		if len(opts.Labels) > 0 {
-			cm.ObjectMeta.Labels = opts.Labels
+			cm.Labels = opts.Labels
 		}
 		if len(opts.Annotations) > 0 {
-			cm.ObjectMeta.Annotations = opts.Annotations
+			cm.Annotations = opts.Annotations
 		}
 	}
 	return h.clientset.CoreV1().ConfigMaps(namespace).Create(ctx, cm, metav1.CreateOptions{})
@@ -131,6 +201,14 @@ func (h *KubernetesHelper) ListConfigMaps(ctx context.Context, namespace, labelS
 	return list.Items, nil
 }
 
+// GetConfigMap returns the ConfigMap with the given name in namespace.
+func (h *KubernetesHelper) GetConfigMap(ctx context.Context, namespace, name string) (*corev1.ConfigMap, error) {
+	if namespace == "" || name == "" {
+		return nil, fmt.Errorf("namespace and name are required")
+	}
+	return h.clientset.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
 // SetConfigMapOwner sets a single owner reference on the ConfigMap.
 func (h *KubernetesHelper) SetConfigMapOwner(ctx context.Context, namespace, name string, owner metav1.OwnerReference) error {
 	if namespace == "" || name == "" {
@@ -142,6 +220,153 @@ func (h *KubernetesHelper) SetConfigMapOwner(ctx context.Context, namespace, nam
 	}
 	cm.OwnerReferences = []metav1.OwnerReference{owner}
 	_, err = h.clientset.CoreV1().ConfigMaps(namespace).Update(ctx, cm, metav1.UpdateOptions{})
+	return err
+}
+
+// GetSecret returns the Secret with the given name in namespace.
+func (h *KubernetesHelper) GetSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
+	if namespace == "" || name == "" {
+		return nil, fmt.Errorf("namespace and name are required")
+	}
+	return h.clientset.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
+// CreateSecret creates a Secret in the given namespace.
+func (h *KubernetesHelper) CreateSecret(ctx context.Context, namespace string, secret *corev1.Secret) (*corev1.Secret, error) {
+	if secret == nil || namespace == "" || secret.Name == "" {
+		return nil, fmt.Errorf("secret, namespace, and name are required")
+	}
+	secret.Namespace = namespace
+	return h.clientset.CoreV1().Secrets(namespace).Create(ctx, secret, metav1.CreateOptions{})
+}
+
+// DeleteSecret deletes a Secret in the given namespace.
+func (h *KubernetesHelper) DeleteSecret(ctx context.Context, namespace, name string, opts metav1.DeleteOptions) error {
+	if namespace == "" || name == "" {
+		return fmt.Errorf("namespace and name are required")
+	}
+	return h.clientset.CoreV1().Secrets(namespace).Delete(ctx, name, opts)
+}
+
+// ListSecrets returns Secrets matching the label selector.
+func (h *KubernetesHelper) ListSecrets(ctx context.Context, namespace, labelSelector string) ([]corev1.Secret, error) {
+	if namespace == "" {
+		return nil, fmt.Errorf("namespace is required")
+	}
+	list, err := h.clientset.CoreV1().Secrets(namespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+	if err != nil {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+// SetSecretOwner sets a single owner reference on the Secret.
+func (h *KubernetesHelper) SetSecretOwner(ctx context.Context, namespace, name string, owner metav1.OwnerReference) error {
+	if namespace == "" || name == "" {
+		return fmt.Errorf("namespace and name are required")
+	}
+	secret, err := h.clientset.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	secret.OwnerReferences = []metav1.OwnerReference{owner}
+	_, err = h.clientset.CoreV1().Secrets(namespace).Update(ctx, secret, metav1.UpdateOptions{})
+	return err
+}
+
+// ListPods returns Pods matching the label selector.
+func (h *KubernetesHelper) ListPods(ctx context.Context, namespace, labelSelector string) ([]corev1.Pod, error) {
+	if namespace == "" {
+		return nil, fmt.Errorf("namespace is required")
+	}
+	list, err := h.clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+	if err != nil {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+// StreamPodLogs streams plain-text logs for a pod container directly to w.
+func (h *KubernetesHelper) StreamPodLogs(ctx context.Context, namespace, podName string, opts *corev1.PodLogOptions, w io.Writer) error {
+	if namespace == "" || podName == "" {
+		return fmt.Errorf("namespace and pod name are required")
+	}
+	if opts == nil {
+		opts = &corev1.PodLogOptions{}
+	}
+	req := h.clientset.CoreV1().Pods(namespace).GetLogs(podName, opts)
+	stream, err := req.Stream(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stream.Close() }()
+	_, err = io.Copy(w, stream)
+	return err
+}
+
+// EmitEvent emits a Kubernetes Event against the given Job using the configured EventRecorder.
+// eventtype must be corev1.EventTypeNormal or corev1.EventTypeWarning.
+// Returns an error if the recorder is not configured or job is nil; the recorder records asynchronously.
+func (h *KubernetesHelper) EmitEvent(job *batchv1.Job, eventtype, reason, messageFmt string, args ...any) error {
+	if h.recorder == nil {
+		return fmt.Errorf("event recorder is not configured")
+	}
+	if job == nil {
+		return fmt.Errorf("job is required")
+	}
+	if eventtype != corev1.EventTypeNormal && eventtype != corev1.EventTypeWarning {
+		return fmt.Errorf("unsupported event type %q: must be %q or %q", eventtype, corev1.EventTypeNormal, corev1.EventTypeWarning)
+	}
+	h.recorder.Eventf(job, eventtype, reason, messageFmt, args...)
+	return nil
+}
+
+// PatchJobStatusAnnotation patches the trustyai.opendatahub.io/evaluation-status annotation on a Job
+// with a JSON-encoded status payload. The annotation is best-effort; callers must not block on failures.
+func (h *KubernetesHelper) PatchJobStatusAnnotation(ctx context.Context, namespace, name string, payload map[string]any) error {
+	if namespace == "" || name == "" {
+		return fmt.Errorf("namespace and name are required")
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal annotation payload: %w", err)
+	}
+	patch := map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{
+				annotationEvaluationStatusKey: string(data),
+			},
+		},
+	}
+	patchBytes, err := json.Marshal(patch)
+	if err != nil {
+		return fmt.Errorf("marshal patch: %w", err)
+	}
+	_, err = h.clientset.BatchV1().Jobs(namespace).Patch(ctx, name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
+	return err
+}
+
+// PatchJobPhaseLabel patches the trustyai.opendatahub.io/evaluation-phase label on a Job.
+// Patching metadata labels does not restart the Job or its Pods.
+func (h *KubernetesHelper) PatchJobPhaseLabel(ctx context.Context, namespace, name, phase string) error {
+	if namespace == "" || name == "" {
+		return fmt.Errorf("namespace and name are required")
+	}
+	if phase == "" {
+		return fmt.Errorf("phase is required")
+	}
+	patch := map[string]any{
+		"metadata": map[string]any{
+			"labels": map[string]string{
+				labelEvaluationPhaseKey: phase,
+			},
+		},
+	}
+	patchBytes, err := json.Marshal(patch)
+	if err != nil {
+		return fmt.Errorf("marshal patch: %w", err)
+	}
+	_, err = h.clientset.BatchV1().Jobs(namespace).Patch(ctx, name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
 	return err
 }
 

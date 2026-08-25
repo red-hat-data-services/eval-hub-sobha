@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
+	"strings"
+	"sync"
 	"time"
 
 	// import the postgres driver - "pgx"
@@ -30,8 +33,8 @@ import (
 
 const (
 	// These are the only drivers currently supported
-	SQLITE_DRIVER   = "sqlite"
-	POSTGRES_DRIVER = "pgx"
+	SQLiteDriver   = "sqlite"
+	PostgresDriver = "pgx"
 )
 
 type sqlStorage struct {
@@ -43,26 +46,37 @@ type sqlStorage struct {
 	tenant            api.Tenant
 	owner             api.User
 	maxArgLength      int
+	isolationLevel    sql.IsolationLevel
+	// systemResourcesMu serializes LoadSystemResources across With* clones that
+	// share the same DB pool (pointer is copied, not the mutex value).
+	systemResourcesMu *sync.Mutex
 }
 
 func NewStorage(
 	config map[string]any,
 	systemCollections map[string]api.CollectionResource,
 	systemProviders map[string]api.ProviderResource,
-	otelEnabled bool,
+	otelStorageScansEnabled bool,
+	otelMetricsEnabled bool,
 	logger *slog.Logger,
 ) (abstractions.Storage, error) {
 	var sqlConfig shared.SQLDatabaseConfig
-	merr := mapstructure.Decode(config, &sqlConfig)
+	decoder, merr := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+		DecodeHook: mapstructure.StringToTimeDurationHookFunc(),
+		Result:     &sqlConfig,
+	})
 	if merr != nil {
+		return nil, merr
+	}
+	if merr = decoder.Decode(config); merr != nil {
 		return nil, merr
 	}
 
 	// check that the driver is supported
 	switch sqlConfig.Driver {
-	case SQLITE_DRIVER:
+	case SQLiteDriver:
 		break
-	case POSTGRES_DRIVER:
+	case PostgresDriver:
 		break
 	default:
 		return nil, fmt.Errorf("unsupported driver: %s", (sqlConfig.Driver))
@@ -78,18 +92,25 @@ func NewStorage(
 
 	var pool *sql.DB
 	var err error
-	if otelEnabled {
+	useOTELOSQL := otelStorageScansEnabled || otelMetricsEnabled
+	if useOTELOSQL {
 		var attrs []attribute.KeyValue
 		switch sqlConfig.Driver {
-		case SQLITE_DRIVER:
+		case SQLiteDriver:
 			attrs = append(attrs, semconv.DBSystemSqlite)
-		case POSTGRES_DRIVER:
+		case PostgresDriver:
 			attrs = append(attrs, semconv.DBSystemPostgreSQL)
 		}
 		if databaseName != "" {
 			attrs = append(attrs, semconv.DBNameKey.String(databaseName))
 		}
 		pool, err = otelsql.Open(sqlConfig.Driver, sqlConfig.URL, otelsql.WithAttributes(attrs...))
+		if err != nil {
+			return nil, err
+		}
+		if otelMetricsEnabled {
+			otelsql.ReportDBStatsMetrics(pool, otelsql.WithAttributes(attrs...))
+		}
 	} else {
 		pool, err = sql.Open(sqlConfig.Driver, sqlConfig.URL)
 	}
@@ -100,7 +121,7 @@ func NewStorage(
 	success := false
 	defer func() {
 		if !success {
-			pool.Close()
+			_ = pool.Close()
 		}
 	}()
 
@@ -116,16 +137,21 @@ func NewStorage(
 
 	var statementsFactory shared.SQLStatementsFactory
 	switch sqlConfig.Driver {
-	case SQLITE_DRIVER:
+	case SQLiteDriver:
 		statementsFactory, err = sqlite.Setup(logger, pool, &sqlConfig)
 		if err != nil {
 			return nil, err
 		}
-	case POSTGRES_DRIVER:
+	case PostgresDriver:
 		statementsFactory, err = postgres.Setup(logger, pool, &sqlConfig)
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	isolationLevel, err := getIsolationLevel(os.Getenv("DEBUG_SQL_ISOLATION_LEVEL"), &sqlConfig, logger)
+	if err != nil {
+		return nil, err
 	}
 
 	s := &sqlStorage{
@@ -135,6 +161,8 @@ func NewStorage(
 		logger:            logger,
 		ctx:               context.Background(),
 		maxArgLength:      512,
+		isolationLevel:    isolationLevel,
+		systemResourcesMu: &sync.Mutex{},
 	}
 
 	// ping the database to verify the DSN provided by the user is valid and the server is accessible
@@ -151,12 +179,48 @@ func NewStorage(
 	}
 
 	// load any system resources
-	if err := s.loadSystemResources(systemCollections, systemProviders); err != nil {
+	if err := s.LoadSystemResources(systemCollections, systemProviders); err != nil {
 		return nil, err
 	}
 
 	success = true
 	return s, nil
+}
+
+func getIsolationLevel(isolationLevel string, config *shared.SQLDatabaseConfig, logger *slog.Logger) (sql.IsolationLevel, error) {
+	// for testing purposes only
+	isolationLevel = strings.TrimSpace(isolationLevel)
+	if isolationLevel != "" {
+		levels := []sql.IsolationLevel{
+			sql.LevelDefault,
+			sql.LevelReadUncommitted,
+			sql.LevelReadCommitted,
+			sql.LevelWriteCommitted,
+			sql.LevelRepeatableRead,
+			sql.LevelSnapshot,
+			sql.LevelSerializable,
+			sql.LevelLinearizable,
+		}
+		for _, level := range levels {
+			if strings.EqualFold(isolationLevel, level.String()) {
+				return level, nil
+			}
+		}
+		logger.Error("Invalid isolation level", "isolation_level", isolationLevel)
+		return sql.LevelDefault, fmt.Errorf("invalid isolation level: %s", isolationLevel)
+	}
+
+	switch config.Driver {
+	case SQLiteDriver:
+		return sql.LevelDefault, nil
+	case PostgresDriver:
+		// Read Committed matches PostgreSQL's default and avoids Serializable
+		// snapshot conflicts (SQLSTATE 40001) under concurrent job updates.
+		// Override with DEBUG_SQL_ISOLATION_LEVEL=Serializable when needed.
+		return sql.LevelReadCommitted, nil
+	default:
+		return sql.LevelDefault, nil
+	}
 }
 
 // Ping the database to verify DSN provided by the user is valid and the
@@ -299,6 +363,8 @@ func (s *sqlStorage) WithLogger(logger *slog.Logger) abstractions.Storage {
 		tenant:            s.tenant,
 		owner:             s.owner,
 		maxArgLength:      s.maxArgLength,
+		isolationLevel:    s.isolationLevel,
+		systemResourcesMu: s.systemResourcesMu,
 	}
 }
 
@@ -312,6 +378,8 @@ func (s *sqlStorage) WithContext(ctx context.Context) abstractions.Storage {
 		tenant:            s.tenant,
 		owner:             s.owner,
 		maxArgLength:      s.maxArgLength,
+		isolationLevel:    s.isolationLevel,
+		systemResourcesMu: s.systemResourcesMu,
 	}
 }
 
@@ -325,6 +393,8 @@ func (s *sqlStorage) WithTenant(tenant api.Tenant) abstractions.Storage {
 		tenant:            tenant,
 		owner:             s.owner,
 		maxArgLength:      s.maxArgLength,
+		isolationLevel:    s.isolationLevel,
+		systemResourcesMu: s.systemResourcesMu,
 	}
 }
 
@@ -338,5 +408,7 @@ func (s *sqlStorage) WithOwner(owner api.User) abstractions.Storage {
 		tenant:            s.tenant,
 		owner:             owner,
 		maxArgLength:      s.maxArgLength,
+		isolationLevel:    s.isolationLevel,
+		systemResourcesMu: s.systemResourcesMu,
 	}
 }

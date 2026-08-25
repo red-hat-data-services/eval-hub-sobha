@@ -163,7 +163,7 @@ func TestHandleListProviders_ReturnsSystemProviders(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	var storage abstractions.Storage = &fakeStorage{providerConfigs: providerConfigs}
 	storage = storage.WithTenant(api.Tenant("test-tenant"))
-	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/providers"),
@@ -172,7 +172,7 @@ func TestHandleListProviders_ReturnsSystemProviders(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleListProviders(ctx, req, resp)
 
@@ -213,7 +213,7 @@ func TestHandleListProviders_AppliesPaginationWhenLimitLessThanSystemProviders(t
 		},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/providers"),
@@ -222,7 +222,7 @@ func TestHandleListProviders_AppliesPaginationWhenLimitLessThanSystemProviders(t
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleListProviders(ctx, req, resp)
 
@@ -263,7 +263,7 @@ func TestHandleListProviders_FilterSystemProvidersWithCommaAndPipe(t *testing.T)
 		},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	tests := []struct {
 		name            string
@@ -311,7 +311,7 @@ func TestHandleListProviders_FilterSystemProvidersWithCommaAndPipe(t *testing.T)
 			}
 			recorder := httptest.NewRecorder()
 			resp := MockResponseWrapper{recorder: recorder}
-			ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+			ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 			h.HandleListProviders(ctx, req, resp)
 
@@ -350,7 +350,7 @@ func TestHandleListProviders_ExcludesSystemProvidersWhenParamFalse(t *testing.T)
 		},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/providers"),
@@ -359,7 +359,7 @@ func TestHandleListProviders_ExcludesSystemProvidersWhenParamFalse(t *testing.T)
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleListProviders(ctx, req, resp)
 
@@ -389,7 +389,7 @@ func TestHandleListProviders_ExcludesBenchmarksWhenParamFalse(t *testing.T) {
 		},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/providers"),
@@ -398,7 +398,7 @@ func TestHandleListProviders_ExcludesBenchmarksWhenParamFalse(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleListProviders(ctx, req, resp)
 
@@ -428,7 +428,7 @@ func TestHandleListProviders_ReturnsUserProvidersFromStorage(t *testing.T) {
 		providers:   []api.ProviderResource{userProvider},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/providers"),
@@ -437,7 +437,7 @@ func TestHandleListProviders_ReturnsUserProvidersFromStorage(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleListProviders(ctx, req, resp)
 
@@ -468,7 +468,7 @@ func TestHandleListProviders_ReturnsErrorWhenStorageFails(t *testing.T) {
 		err:         fmt.Errorf("storage unavailable"),
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/providers"),
@@ -477,7 +477,7 @@ func TestHandleListProviders_ReturnsErrorWhenStorageFails(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleListProviders(ctx, req, resp)
 
@@ -488,7 +488,7 @@ func TestHandleListProviders_ReturnsErrorWhenStorageFails(t *testing.T) {
 
 func TestHandleListProviders_Returns400WhenInvalidLimit(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(&fakeStorage{}, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(&fakeStorage{}, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/providers"),
@@ -497,7 +497,7 @@ func TestHandleListProviders_Returns400WhenInvalidLimit(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleListProviders(ctx, req, resp)
 
@@ -518,15 +518,15 @@ func TestHandleListProvidersReturnsEmptyForInvalidProviderID(t *testing.T) {
 		},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("GET", "/api/v1/evaluations/providers/unknown"),
-		pathValues:  map[string]string{constants.PATH_PARAMETER_PROVIDER_ID: "unknown"},
+		pathValues:  map[string]string{constants.PathParameterProviderID: "unknown"},
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleGetProvider(ctx, req, resp)
 
@@ -553,17 +553,17 @@ func TestHandleUpdateProvider(t *testing.T) {
 	}
 	// providerConfigs empty so getSystemProvider returns nil
 	logger := logging.FallbackLogger() // slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	body := `{"name":"Updated Name","description":"Updated desc","benchmarks":[]}`
 	req := &providersRequest{
 		MockRequest: createMockRequest("PUT", "/api/v1/evaluations/providers/"+providerID),
-		pathValues:  map[string]string{constants.PATH_PARAMETER_PROVIDER_ID: providerID},
+		pathValues:  map[string]string{constants.PathParameterProviderID: providerID},
 	}
 	req.SetBody([]byte(body))
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleUpdateProvider(ctx, req, resp)
 
@@ -591,17 +591,17 @@ func TestHandleUpdateProviderRejectsSystemProvider(t *testing.T) {
 		},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	body := `{"name":"Hacked","description":"","benchmarks":[]}`
 	req := &providersRequest{
 		MockRequest: createMockRequest("PUT", "/api/v1/evaluations/providers/lm_evaluation_harness"),
-		pathValues:  map[string]string{constants.PATH_PARAMETER_PROVIDER_ID: "lm_evaluation_harness"},
+		pathValues:  map[string]string{constants.PathParameterProviderID: "lm_evaluation_harness"},
 	}
 	req.SetBody([]byte(body))
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleUpdateProvider(ctx, req, resp)
 
@@ -625,17 +625,17 @@ func TestHandlePatchProvider(t *testing.T) {
 		},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	body := `[{"op":"replace","path":"/description","value":"Patched description"}]`
 	req := &providersRequest{
 		MockRequest: createMockRequest("PATCH", "/api/v1/evaluations/providers/"+providerID),
-		pathValues:  map[string]string{constants.PATH_PARAMETER_PROVIDER_ID: providerID},
+		pathValues:  map[string]string{constants.PathParameterProviderID: providerID},
 	}
 	req.SetBody([]byte(body))
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandlePatchProvider(ctx, req, resp)
 
@@ -664,19 +664,19 @@ func TestHandlePatchProviderRejectsImmutablePaths(t *testing.T) {
 		},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	immutablePaths := []string{"/resource", "/resource/id", "/resource/tenant", "/created_at", "/updated_at"}
 	for _, path := range immutablePaths {
 		body := fmt.Sprintf(`[{"op":"replace","path":"%s","value":"hacked"}]`, path)
 		req := &providersRequest{
 			MockRequest: createMockRequest("PATCH", "/api/v1/evaluations/providers/"+providerID),
-			pathValues:  map[string]string{constants.PATH_PARAMETER_PROVIDER_ID: providerID},
+			pathValues:  map[string]string{constants.PathParameterProviderID: providerID},
 		}
 		req.SetBody([]byte(body))
 		recorder := httptest.NewRecorder()
 		resp := MockResponseWrapper{recorder: recorder}
-		ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+		ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 		h.HandlePatchProvider(ctx, req, resp)
 		if recorder.Code != 400 {
 			t.Errorf("path %q: expected 400, got %d body %s", path, recorder.Code, recorder.Body.String())
@@ -695,17 +695,17 @@ func TestHandlePatchProviderRejectsSystemProvider(t *testing.T) {
 		},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil)
+	h := handlers.New(&fakeStorage{providerConfigs: providerConfigs}, validation.NewValidator(), &fakeRuntime{}, nil, nil, nil)
 
 	body := `[{"op":"replace","path":"/name","value":"Hacked"}]`
 	req := &providersRequest{
 		MockRequest: createMockRequest("PATCH", "/api/v1/evaluations/providers/lm_evaluation_harness"),
-		pathValues:  map[string]string{constants.PATH_PARAMETER_PROVIDER_ID: "lm_evaluation_harness"},
+		pathValues:  map[string]string{constants.PathParameterProviderID: "lm_evaluation_harness"},
 	}
 	req.SetBody([]byte(body))
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandlePatchProvider(ctx, req, resp)
 
@@ -718,7 +718,7 @@ func TestHandleCreateProvider(t *testing.T) {
 	storage := &fakeStorage{}
 	validate := validation.NewValidator()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
 
 	body := `{"name":"My Provider","description":"A test provider","benchmarks":[{"id":"bench-1","provider_id":"p1"}]}`
 	req := &providersRequest{
@@ -729,7 +729,7 @@ func TestHandleCreateProvider(t *testing.T) {
 	req.SetBody([]byte(body))
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleCreateProvider(ctx, req, resp)
 
@@ -752,15 +752,15 @@ func TestHandleDeleteProvider(t *testing.T) {
 	storage := &fakeStorage{}
 	validate := validation.NewValidator()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("DELETE", "/api/v1/evaluations/providers/my-provider"),
-		pathValues:  map[string]string{constants.PATH_PARAMETER_PROVIDER_ID: "my-provider"},
+		pathValues:  map[string]string{constants.PathParameterProviderID: "my-provider"},
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleDeleteProvider(ctx, req, resp)
 
@@ -773,7 +773,7 @@ func TestHandleDeleteProvider_MissingPathParam(t *testing.T) {
 	storage := &fakeStorage{}
 	validate := validation.NewValidator()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil)
+	h := handlers.New(storage, validate, &fakeRuntime{}, nil, nil, nil)
 
 	req := &providersRequest{
 		MockRequest: createMockRequest("DELETE", "/api/v1/evaluations/providers/"),
@@ -781,7 +781,7 @@ func TestHandleDeleteProvider_MissingPathParam(t *testing.T) {
 	}
 	recorder := httptest.NewRecorder()
 	resp := MockResponseWrapper{recorder: recorder}
-	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, time.Second, "test-user", "test-tenant")
+	ctx := executioncontext.NewExecutionContext(context.Background(), "req-1", logger, "test-user", "test-tenant")
 
 	h.HandleDeleteProvider(ctx, req, resp)
 

@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"strings"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/constants"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/metrics"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
 	"github.com/eval-hub/eval-hub/pkg/api"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -51,9 +54,19 @@ func (r *K8sRuntime) WithContext(ctx context.Context) abstractions.Runtime {
 	}
 }
 
+// Close stops the Kubernetes EventBroadcaster background goroutines started by NewKubernetesHelper.
+// WithLogger/WithContext copies share the same helper pointer, so Close must be called exactly once
+// on the root runtime returned by NewK8sRuntime.
+func (r *K8sRuntime) Close() error {
+	if r.helper == nil {
+		return nil
+	}
+	return r.helper.Close()
+}
+
 func (r *K8sRuntime) RunEvaluationJob(
 	evaluation *api.EvaluationJobResource,
-	benchmarks []api.BenchmarkConfig,
+	benchmarks []api.EvaluationBenchmarkConfig,
 	storage abstractions.RuntimeStorage,
 ) error {
 	if len(benchmarks) == 0 {
@@ -64,6 +77,7 @@ func (r *K8sRuntime) RunEvaluationJob(
 		for idx, bench := range benchmarks {
 			benchCtx := context.Background()
 			if err := r.createBenchmarkResources(benchCtx, r.logger, evaluation, &bench, idx, storage); err != nil {
+				metrics.RecordBenchmarkRuntimeError(benchCtx, r.Name())
 				r.logger.Error(
 					"kubernetes job creation failed",
 					"error", err,
@@ -88,10 +102,16 @@ func (r *K8sRuntime) RunEvaluationJob(
 	return nil
 }
 
+// jobForegroundDeleteOptions deletes Job-owned Pods before removing the Job so stuck Init
+// pods cannot outlive a background Job delete during hard_delete or orphan cleanup.
+func jobForegroundDeleteOptions() metav1.DeleteOptions {
+	propagationPolicy := metav1.DeletePropagationForeground
+	return metav1.DeleteOptions{PropagationPolicy: &propagationPolicy}
+}
+
 func (r *K8sRuntime) DeleteEvaluationJobResources(evaluation *api.EvaluationJobResource) error {
 	namespace := resolveNamespace(string(evaluation.Resource.Tenant))
-	propagationPolicy := metav1.DeletePropagationBackground
-	deleteOptions := metav1.DeleteOptions{PropagationPolicy: &propagationPolicy}
+	deleteOptions := jobForegroundDeleteOptions()
 
 	r.logger.Info(
 		"deleting evaluation runtime resources",
@@ -109,7 +129,6 @@ func (r *K8sRuntime) DeleteEvaluationJobResources(evaluation *api.EvaluationJobR
 	if err != nil {
 		return err
 	}
-
 	var deleteErr error
 	for _, job := range jobs {
 		r.logger.Info(
@@ -122,8 +141,9 @@ func (r *K8sRuntime) DeleteEvaluationJobResources(evaluation *api.EvaluationJobR
 			deleteErr = errors.Join(deleteErr, err)
 		}
 	}
-	// OwnerReferences should GC ConfigMaps when Jobs are deleted, but we delete explicitly
-	// to avoid orphans if the owner ref was never set or the job delete is delayed.
+	// Delete ConfigMaps explicitly to avoid orphans if the owner ref was never set or the
+	// job delete is delayed. OwnerReferences GC them automatically when the Job is removed,
+	// but explicit deletion is a safe belt-and-suspenders measure.
 	for _, configMap := range configMaps {
 		r.logger.Info(
 			"deleting evaluation runtime configmap",
@@ -135,13 +155,30 @@ func (r *K8sRuntime) DeleteEvaluationJobResources(evaluation *api.EvaluationJobR
 			deleteErr = errors.Join(deleteErr, err)
 		}
 	}
+	// Delete ref secrets explicitly using the same label selector so they are never orphaned
+	// even if the Job's owner-reference GC is delayed or the owner ref was never set.
+	secrets, err := r.helper.ListSecrets(r.ctx, namespace, labelSelector)
+	if err != nil {
+		deleteErr = errors.Join(deleteErr, err)
+	}
+	for _, secret := range secrets {
+		r.logger.Info(
+			"deleting evaluation runtime ref secret",
+			"job_id", evaluation.Resource.ID,
+			"secret_name", secret.Name,
+			"namespace", namespace,
+		)
+		if err := r.helper.DeleteSecret(r.ctx, namespace, secret.Name, deleteOptions); err != nil && !apierrors.IsNotFound(err) {
+			deleteErr = errors.Join(deleteErr, err)
+		}
+	}
 	return deleteErr
 }
 
 func (r *K8sRuntime) createBenchmarkResources(ctx context.Context,
 	logger *slog.Logger,
 	evaluation *api.EvaluationJobResource,
-	benchmark *api.BenchmarkConfig,
+	benchmark *api.EvaluationBenchmarkConfig,
 	benchmarkIndex int,
 	storage abstractions.RuntimeStorage,
 ) error {
@@ -151,7 +188,38 @@ func (r *K8sRuntime) createBenchmarkResources(ctx context.Context,
 	if err != nil {
 		return err
 	}
-	jobConfig, err := buildJobConfig(evaluation, provider, benchmark, benchmarkIndex, r.serviceConfig)
+	var hardwareProfile *hardwareProfileResources
+	effectiveHW := api.EffectiveHardwareConfig(benchmark, &evaluation.EvaluationJobConfig)
+	if effectiveHW != nil {
+		profileName := strings.TrimSpace(effectiveHW.HardwareProfileName)
+		if profileName != "" {
+			// Create already validated existence/disabled via ValidateHardwareProfiles.
+			// Re-fetch here only to apply resources and scheduling to the Job.
+			profileNamespace, err := hardwareProfilesNamespace()
+			if err != nil {
+				logger.Error(
+					"hardware profiles namespace is not configured",
+					"error", err,
+					"env", hardwareProfilesNamespaceEnv,
+					"job_id", evaluation.Resource.ID,
+					"benchmark_id", benchmarkID,
+					"profile", profileName,
+				)
+				return fmt.Errorf("job %s benchmark %s: %w", evaluation.Resource.ID, benchmarkID, err)
+			}
+			profileCR, err := r.helper.GetHardwareProfile(ctx, profileNamespace, profileName)
+			if err != nil {
+				return fmt.Errorf("job %s benchmark %s: fetch hardware profile %q in namespace %q: %w",
+					evaluation.Resource.ID, benchmarkID, profileName, profileNamespace, err)
+			}
+			parsed, err := parseHardwareProfileResources(profileCR)
+			if err != nil {
+				return fmt.Errorf("job %s benchmark %s: parse hardware profile %q: %w", evaluation.Resource.ID, benchmarkID, profileName, err)
+			}
+			hardwareProfile = parsed
+		}
+	}
+	jobConfig, err := buildJobConfig(evaluation, provider, benchmark, benchmarkIndex, r.serviceConfig, hardwareProfile)
 	if err != nil {
 		logger.Error("kubernetes job config error", "benchmark_id", benchmarkID, "error", err)
 		return fmt.Errorf("job %s benchmark %s: %w", evaluation.Resource.ID, benchmarkID, err)
@@ -160,20 +228,53 @@ func (r *K8sRuntime) createBenchmarkResources(ctx context.Context,
 		return fmt.Errorf("service config is required")
 	}
 	jobConfig.testDataInitImage = r.serviceConfig.Service.EvalInitImage
+	jobConfig.mlflowCABundleConfigMap = r.resolveMLFlowCABundleConfigMap(ctx, jobConfig, logger)
 	logger.Info(
 		"kubernetes job config",
 		"job_id", evaluation.Resource.ID,
 		"benchmark_id", benchmarkID,
 		"service_account", jobConfig.serviceAccountName,
 		"service_ca_configmap", jobConfig.serviceCAConfigMap,
+		"mlflow_ca_bundle_configmap", jobConfig.mlflowCABundleConfigMap,
 		"eval_hub_url", jobConfig.evalHubURL,
 	)
+	// When a model URL is present, redirect the adapter through the sidecar model proxy so
+	// all model traffic (open and authenticated) flows through the sidecar. For pre-recorded-data
+	// jobs the model URL is empty and the entire model proxy / auth pipeline is skipped.
+	var secretInfo modelSecretInfo
+	if jobConfig.modelTargetURL != "" {
+		rewrittenModelURL, err := rewriteModelURLForSidecar(jobConfig.sidecarBaseURL, jobConfig.modelTargetURL)
+		if err != nil {
+			return fmt.Errorf("job %s benchmark %s: rewriting model URL for sidecar: %w", evaluation.Resource.ID, benchmarkID, err)
+		}
+		jobConfig.jobSpec.Model.URL = rewrittenModelURL
+
+		if jobConfig.modelAuthSecretRef != "" {
+			secretInfo, err = inspectModelSecret(ctx, jobConfig.namespace, jobConfig.modelAuthSecretRef, r.helper)
+			if err != nil {
+				logger.Error("kubernetes model secret inspect error", "benchmark_id", benchmarkID, "error", err)
+				return fmt.Errorf("job %s benchmark %s: reading model auth secret: %w", evaluation.Resource.ID, benchmarkID, err)
+			}
+			if secretInfo.hasCredentialKeys {
+				jobConfig.modelInternalRefSecretName = buildK8sName(jobConfig.jobID, jobConfig.resourceGUID, "-model-ref")
+			} else {
+				logger.Info("model credential secret has no proxy-injectable keys; sidecar proxy active for SA token")
+			}
+		}
+	}
+	// Build sidecar config after inspecting the model secret so modelInternalRefSecretName is set.
+	sidecarJSON, err := sidecarForJobPod(r.serviceConfig, jobConfig)
+	if err != nil {
+		return fmt.Errorf("job %s benchmark %s: sidecar config json: %w", evaluation.Resource.ID, benchmarkID, err)
+	}
+	jobConfig.sidecarConfig = sidecarJSON
+
 	configMap, err := buildConfigMap(jobConfig)
 	if err != nil {
 		logger.Error("kubernetes configmap build error", "benchmark_id", benchmarkID, "error", err)
 		return fmt.Errorf("job %s benchmark %s: %w", evaluation.Resource.ID, benchmarkID, err)
 	}
-	job, err := buildJob(jobConfig)
+	job, err := buildJob(jobConfig, r.serviceConfig)
 	if err != nil {
 		logger.Error("kubernetes job build error", "benchmark_id", benchmarkID, "error", err)
 		return fmt.Errorf("job %s benchmark %s: %w", evaluation.Resource.ID, benchmarkID, err)
@@ -206,18 +307,39 @@ func (r *K8sRuntime) createBenchmarkResources(ctx context.Context,
 	logger.Info("kubernetes resource", "kind", "ConfigMap", "object", configMap)
 	logger.Info("kubernetes resource", "kind", "Job", "object", job)
 
+	// Create the ephemeral internalModelRef secret before the Job so the Pod can mount it.
+	if jobConfig.modelInternalRefSecretName != "" {
+		_, err := buildInternalModelRefSecret(ctx, jobConfig.namespace, jobConfig.modelInternalRefSecretName, secretInfo.data, jobConfig.sidecarBaseURL, jobLabels(jobConfig), r.helper)
+		if err != nil {
+			logger.Error("kubernetes internalModelRef secret create error", "namespace", jobConfig.namespace, "name", jobConfig.modelInternalRefSecretName, "error", err)
+			return fmt.Errorf("job %s benchmark %s: internalModelRef secret: %w", evaluation.Resource.ID, benchmarkID, err)
+		}
+		logger.Info("kubernetes internalModelRef secret created", "namespace", jobConfig.namespace, "name", jobConfig.modelInternalRefSecretName)
+	}
+
+	cleanupModelRefSecret := func() {
+		if jobConfig.modelInternalRefSecretName == "" {
+			return
+		}
+		if cleanupErr := r.helper.DeleteSecret(ctx, jobConfig.namespace, jobConfig.modelInternalRefSecretName, metav1.DeleteOptions{}); cleanupErr != nil && !apierrors.IsNotFound(cleanupErr) {
+			logger.Error("failed to delete internalModelRef secret after error", "error", cleanupErr)
+		}
+	}
+
 	_, err = r.helper.CreateConfigMap(ctx, configMap.Namespace, configMap.Name, configMap.Data, &CreateConfigMapOptions{
 		Labels:      configMap.Labels,
 		Annotations: configMap.Annotations,
 	})
 	if err != nil {
 		logger.Error("kubernetes configmap create error", "namespace", configMap.Namespace, "name", configMap.Name, "error", err)
+		cleanupModelRefSecret()
 		return fmt.Errorf("job %s benchmark %s: %w", evaluation.Resource.ID, benchmarkID, err)
 	}
 
 	createdJob, err := r.helper.CreateJob(ctx, job)
 	if err != nil {
 		logger.Error("kubernetes job create error", "namespace", job.Namespace, "name", job.Name, "error", err)
+		cleanupModelRefSecret()
 		cleanupErr := r.helper.DeleteConfigMap(ctx, configMap.Namespace, configMap.Name)
 		if cleanupErr != nil && !apierrors.IsNotFound(cleanupErr) {
 			if logger != nil {
@@ -234,23 +356,166 @@ func (r *K8sRuntime) createBenchmarkResources(ctx context.Context,
 		Controller: boolPtr(true),
 	}
 	if err := r.helper.SetConfigMapOwner(ctx, configMap.Namespace, configMap.Name, ownerRef); err != nil {
+		if apierrors.IsNotFound(err) {
+			// Race: hard_delete arrived during creation and removed the ConfigMap before the
+			// owner reference could be set. The K8s Job was created but can never mount the
+			// missing ConfigMap — delete it now to prevent an orphaned, permanently-stuck job.
+			logger.Warn("configmap deleted mid-creation (race with hard_delete) — cleaning up orphaned job",
+				"namespace", createdJob.Namespace, "job", createdJob.Name, "configmap", configMap.Name)
+			if delErr := r.helper.DeleteJob(ctx, createdJob.Namespace, createdJob.Name, jobForegroundDeleteOptions()); delErr != nil && !apierrors.IsNotFound(delErr) {
+				logger.Error("failed to delete orphaned job", "namespace", createdJob.Namespace, "name", createdJob.Name, "error", delErr)
+				return delErr
+			}
+			cleanupModelRefSecret()
+			return nil
+		}
 		logger.Error("failed to set configmap owner reference", "namespace", configMap.Namespace, "name", configMap.Name, "error", err)
+	}
+	// Point the internalModelRef secret at the Job so Kubernetes GC deletes it when the Job is removed.
+	// If SetSecretOwner fails, delete the secret immediately to avoid orphaning it.
+	if jobConfig.modelInternalRefSecretName != "" {
+		if err := r.helper.SetSecretOwner(ctx, jobConfig.namespace, jobConfig.modelInternalRefSecretName, ownerRef); err != nil {
+			logger.Error("failed to set internalModelRef secret owner reference; cleaning up to avoid orphan", "namespace", jobConfig.namespace, "name", jobConfig.modelInternalRefSecretName, "error", err)
+			cleanupModelRefSecret()
+		}
 	}
 	return nil
 }
 
-func buildBenchmarkFailureStatus(benchmark *api.BenchmarkConfig, benchmarkIndex int, runErr error) *api.StatusEvent {
+func buildBenchmarkFailureStatus(benchmark *api.EvaluationBenchmarkConfig, benchmarkIndex int, runErr error) *api.StatusEvent {
 	return &api.StatusEvent{
 		BenchmarkStatusEvent: &api.BenchmarkStatusEvent{
 			ProviderID:     benchmark.ProviderID,
 			ID:             benchmark.ID,
 			BenchmarkIndex: benchmarkIndex,
 			Status:         api.StateFailed,
-			ErrorMessage:   &api.MessageInfo{Message: runErr.Error(), MessageCode: constants.MESSAGE_CODE_EVALUATION_JOB_FAILED},
+			ErrorMessage: api.WithMessageOrigin(&api.MessageInfo{
+				Message:     runErr.Error(),
+				MessageCode: constants.MessageCodeEvaluationJobFailed,
+			}, api.MessageOriginServer),
 		},
 	}
 }
 
 func (r *K8sRuntime) Name() string {
 	return "kubernetes"
+}
+
+// ValidateHardwareProfiles ensures referenced HardwareProfiles exist, are enabled,
+// and can be parsed. Called from the create handler before the job is persisted.
+func (r *K8sRuntime) ValidateHardwareProfiles(benchmarks []api.EvaluationBenchmarkConfig) error {
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	logger := r.logger
+	for _, benchmark := range benchmarks {
+		if benchmark.HardwareConfig == nil {
+			continue
+		}
+		profileName := strings.TrimSpace(benchmark.HardwareConfig.HardwareProfileName)
+		if profileName == "" {
+			continue
+		}
+		profileNamespace, err := hardwareProfilesNamespace()
+		if err != nil {
+			if logger != nil {
+				logger.Error(
+					"hardware profiles namespace is not configured",
+					"error", err,
+					"env", hardwareProfilesNamespaceEnv,
+					"profile", profileName,
+				)
+			}
+			return serviceerrors.NewServiceError(messages.HardwareProfileFetchFailed, "Name", profileName)
+		}
+		profileCR, err := r.helper.GetHardwareProfile(ctx, profileNamespace, profileName)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return serviceerrors.NewServiceError(messages.HardwareProfileNotFound, "Name", profileName)
+			}
+			if logger != nil {
+				logger.Error(
+					"failed to fetch hardware profile",
+					"error", err,
+					"namespace", profileNamespace,
+					"profile", profileName,
+				)
+			}
+			return serviceerrors.NewServiceError(messages.HardwareProfileFetchFailed, "Name", profileName)
+		}
+		if isHardwareProfileDisabled(profileCR) {
+			return serviceerrors.NewServiceError(messages.HardwareProfileDisabled, "Name", profileName)
+		}
+		if _, err := parseHardwareProfileResources(profileCR); err != nil {
+			return serviceerrors.NewServiceError(messages.HardwareProfileInvalid, "Name", profileName, "Error", err.Error())
+		}
+	}
+	return nil
+}
+
+// rewriteModelURLForSidecar returns a URL with the scheme and host of sidecarBaseURL
+// but the path (and any query/fragment) of modelURL. This lets the adapter call the
+// sidecar at localhost while preserving the full path prefix from the user's model URL
+// (e.g. /llm/llama-3-1-8b-instruct/v1 for a KServe Gateway API ingress route).
+// The sidecar Rewrite function forwards the incoming path verbatim to the real model
+// host (it only swaps scheme+host), so the full path is preserved end-to-end.
+func rewriteModelURLForSidecar(sidecarBaseURL, modelURL string) (string, error) {
+	sidecar, err := url.Parse(strings.TrimSuffix(sidecarBaseURL, "/"))
+	if err != nil {
+		return "", fmt.Errorf("invalid sidecar base URL %q: %w", sidecarBaseURL, err)
+	}
+	if sidecar.Host == "" {
+		return "", fmt.Errorf("invalid sidecar base URL %q: missing host", sidecarBaseURL)
+	}
+	model, err := url.Parse(strings.TrimSuffix(modelURL, "/"))
+	if err != nil {
+		return "", fmt.Errorf("invalid model URL %q: %w", modelURL, err)
+	}
+	out := &url.URL{
+		Scheme:   sidecar.Scheme,
+		Host:     sidecar.Host,
+		Path:     model.Path,
+		RawQuery: model.RawQuery,
+		Fragment: model.Fragment,
+	}
+	return out.String(), nil
+}
+
+// resolveMLFlowCABundleConfigMap enables mounting {instance}-mlflow-ca-bundle only when
+// that ConfigMap already exists in the job namespace with a non-empty ca-bundle.crt entry.
+// The job-pod mount path is independent of the EvalHub API's MLFLOW_CA_CERT_PATH.
+func (r *K8sRuntime) resolveMLFlowCABundleConfigMap(ctx context.Context, cfg *jobConfig, logger *slog.Logger) string {
+	if cfg == nil || cfg.evalHubInstanceName == "" || cfg.mlflowTrackingURI == "" {
+		return ""
+	}
+	cmName := mlflowCABundleConfigMapName(cfg.evalHubInstanceName)
+	cm, err := r.helper.GetConfigMap(ctx, cfg.namespace, cmName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			logger.Info(
+				"MLflow CA bundle ConfigMap not found; falling back to service CA / configured CA path",
+				"configmap", cmName,
+				"namespace", cfg.namespace,
+			)
+			return ""
+		}
+		logger.Warn(
+			"failed to check MLflow CA bundle ConfigMap; falling back to service CA / configured CA path",
+			"configmap", cmName,
+			"namespace", cfg.namespace,
+			"error", err,
+		)
+		return ""
+	}
+	if strings.TrimSpace(cm.Data[mlflowCABundleFile]) == "" {
+		logger.Info(
+			"MLflow CA bundle ConfigMap missing or empty ca-bundle.crt; falling back to service CA / configured CA path",
+			"configmap", cmName,
+			"namespace", cfg.namespace,
+			"key", mlflowCABundleFile,
+		)
+		return ""
+	}
+	return cmName
 }

@@ -10,11 +10,15 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // API endpoint constants
 const (
+	// Version endpoint
+	endpointVersion = "/version"
+
 	// Base API path
 	apiBasePath = "/api/2.0/mlflow"
 
@@ -30,13 +34,33 @@ const (
 
 // Client represents an MLflow API client
 type Client struct {
-	ctx           context.Context
-	baseURL       string
-	httpClient    *http.Client
-	authToken     string
-	authTokenPath string
-	workspace     string
-	logger        *slog.Logger
+	ctx                        context.Context
+	baseURL                    string
+	httpClient                 *http.Client
+	authToken                  string
+	authTokenPath              string
+	authTokenPathWarningLogged atomic.Bool
+	workspace                  string
+	workspacesEnabled          bool
+	logger                     *slog.Logger
+}
+
+func (c *Client) copy() *Client {
+	if c == nil {
+		return nil
+	}
+	cp := &Client{
+		ctx:               c.ctx,
+		baseURL:           c.baseURL,
+		httpClient:        c.httpClient,
+		authToken:         c.authToken,
+		authTokenPath:     c.authTokenPath,
+		workspace:         c.workspace,
+		workspacesEnabled: c.workspacesEnabled,
+		logger:            c.logger,
+	}
+	cp.authTokenPathWarningLogged.Store(c.authTokenPathWarningLogged.Load())
+	return cp
 }
 
 // NewClient creates a new MLflow client
@@ -60,45 +84,27 @@ func (c *Client) WithHTTPClient(httpClient *http.Client) *Client {
 	if c == nil {
 		return nil
 	}
-	return &Client{
-		ctx:           c.ctx,
-		baseURL:       c.baseURL,
-		httpClient:    httpClient,
-		authToken:     c.authToken,
-		authTokenPath: c.authTokenPath,
-		workspace:     c.workspace,
-		logger:        c.logger,
-	}
+	cp := c.copy()
+	cp.httpClient = httpClient
+	return cp
 }
 
 func (c *Client) WithContext(ctx context.Context) *Client {
 	if c == nil {
 		return nil
 	}
-	return &Client{
-		ctx:           ctx,
-		baseURL:       c.baseURL,
-		httpClient:    c.httpClient,
-		authToken:     c.authToken,
-		authTokenPath: c.authTokenPath,
-		workspace:     c.workspace,
-		logger:        c.logger,
-	}
+	cp := c.copy()
+	cp.ctx = ctx
+	return cp
 }
 
 func (c *Client) WithLogger(logger *slog.Logger) *Client {
 	if c == nil {
 		return nil
 	}
-	return &Client{
-		ctx:           c.ctx,
-		baseURL:       c.baseURL,
-		httpClient:    c.httpClient,
-		authToken:     c.authToken,
-		authTokenPath: c.authTokenPath,
-		workspace:     c.workspace,
-		logger:        logger,
-	}
+	cp := c.copy()
+	cp.logger = logger
+	return cp
 }
 
 // WithToken sets a static auth token (for local development without a token file).
@@ -106,15 +112,9 @@ func (c *Client) WithToken(authToken string) *Client {
 	if c == nil {
 		return nil
 	}
-	return &Client{
-		ctx:           c.ctx,
-		baseURL:       c.baseURL,
-		httpClient:    c.httpClient,
-		authToken:     authToken,
-		authTokenPath: c.authTokenPath,
-		workspace:     c.workspace,
-		logger:        c.logger,
-	}
+	cp := c.copy()
+	cp.authToken = authToken
+	return cp
 }
 
 // WithTokenPath sets a file path from which the auth token is read on each request.
@@ -124,30 +124,46 @@ func (c *Client) WithTokenPath(authTokenPath string) *Client {
 	if c == nil {
 		return nil
 	}
-	return &Client{
-		ctx:           c.ctx,
-		baseURL:       c.baseURL,
-		httpClient:    c.httpClient,
-		authToken:     c.authToken,
-		authTokenPath: authTokenPath,
-		workspace:     c.workspace,
-		logger:        c.logger,
-	}
+	cp := c.copy()
+	cp.authTokenPath = authTokenPath
+	return cp
 }
 
+// WithWorkspacesSupport records whether the server supports X-MLFLOW-WORKSPACE headers.
+// Call ProbeWorkspacesEnabled during client setup, then pass the result here.
+func (c *Client) WithWorkspacesSupport(enabled bool) *Client {
+	if c == nil {
+		return nil
+	}
+	cp := c.copy()
+	cp.workspacesEnabled = enabled
+	if !enabled {
+		cp.workspace = ""
+	}
+	return cp
+}
+
+// WithWorkspace sets the workspace name sent as X-MLFLOW-WORKSPACE when the server supports workspaces.
 func (c *Client) WithWorkspace(workspace string) *Client {
 	if c == nil {
 		return nil
 	}
-	return &Client{
-		ctx:           c.ctx,
-		baseURL:       c.baseURL,
-		httpClient:    c.httpClient,
-		authToken:     c.authToken,
-		authTokenPath: c.authTokenPath,
-		workspace:     workspace,
-		logger:        c.logger,
+	cp := c.copy()
+	workspace = strings.TrimSpace(workspace)
+	if workspace == "" {
+		cp.workspace = ""
+		return cp
 	}
+	if !cp.workspacesEnabled {
+		cp.logger.Info(
+			"MLflow workspaces not enabled on server; ignoring workspace",
+			"workspace", workspace,
+		)
+		cp.workspace = ""
+		return cp
+	}
+	cp.workspace = workspace
+	return cp
 }
 
 func (c *Client) GetHTTPClient() *http.Client {
@@ -174,7 +190,10 @@ func (c *Client) resolveAuthToken() string {
 	if c.authTokenPath != "" {
 		tokenData, err := os.ReadFile(c.authTokenPath)
 		if err != nil {
-			c.logger.Warn("Failed to read auth token file, falling back to static token", "path", c.authTokenPath, "error", err)
+			if !c.authTokenPathWarningLogged.Load() {
+				c.authTokenPathWarningLogged.Store(true)
+				c.logger.Warn("Failed to read auth token file, falling back to static token", "path", c.authTokenPath, "error", err)
+			}
 		} else if token := strings.TrimSpace(string(tokenData)); token != "" {
 			return token
 		}
@@ -182,8 +201,29 @@ func (c *Client) resolveAuthToken() string {
 	return c.authToken
 }
 
-// doRequest performs an HTTP request to the MLflow API
+func (c *Client) applyAuthHeader(req *http.Request) {
+	token := c.resolveAuthToken()
+	if token == "" {
+		return
+	}
+	if strings.HasPrefix(token, "Bearer ") || strings.HasPrefix(token, "Basic ") {
+		req.Header.Set("Authorization", token)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+}
+
+// doRequest performs an HTTP request to the MLflow API, including X-MLFLOW-WORKSPACE when configured.
 func (c *Client) doRequest(method, endpoint string, body any) ([]byte, error) {
+	return c.doRequestInternal(method, endpoint, body, true)
+}
+
+// doRequestWithoutWorkspace performs an MLflow API request without the X-MLFLOW-WORKSPACE header.
+func (c *Client) doRequestWithoutWorkspace(method, endpoint string, body any) ([]byte, error) {
+	return c.doRequestInternal(method, endpoint, body, false)
+}
+
+func (c *Client) doRequestInternal(method, endpoint string, body any, includeWorkspaceHeader bool) ([]byte, error) {
 	c.logger.Info("MLFlow request started", "method", method, "endpoint", endpoint)
 
 	var reqBody io.Reader
@@ -209,18 +249,11 @@ func (c *Client) doRequest(method, endpoint string, body any) ([]byte, error) {
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	if token := c.resolveAuthToken(); token != "" {
-		if strings.HasPrefix(token, "Bearer ") || strings.HasPrefix(token, "Basic ") {
-			req.Header.Set("Authorization", token)
-		} else {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-	}
-	// ODH-specific: the X-MLFLOW-WORKSPACE header is a non-standard extension
-	// used by Open Data Hub MLFlow to scope API requests to a Kubernetes
-	// namespace. This header is only set when workspace is explicitly configured
-	// (via MLFLOW_WORKSPACE env var). It has no effect on upstream MLFlow.
-	if c.workspace != "" {
+	c.applyAuthHeader(req)
+	// X-MLFLOW-WORKSPACE scopes requests to a workspace on servers started with
+	// --enable-workspaces (MLflow 3.10+). Sending it when workspaces are disabled
+	// returns FEATURE_DISABLED from MLflow 3.13+.
+	if includeWorkspaceHeader && c.workspacesEnabled && c.workspace != "" {
 		req.Header.Set("X-MLFLOW-WORKSPACE", c.workspace)
 	}
 
@@ -229,8 +262,7 @@ func (c *Client) doRequest(method, endpoint string, body any) ([]byte, error) {
 		c.logger.Info("MLFlow request errored", "method", method, "endpoint", endpoint, "stage", "failed to execute request", "error", err.Error())
 		return nil, fmt.Errorf("failed to execute request: %w", err)
 	}
-	defer resp.Body.Close()
-
+	defer func() { _ = resp.Body.Close() }()
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		c.logger.Info("MLFlow request errored", "method", method, "endpoint", endpoint, "stage", "failed to read response body", "error", err.Error())
@@ -268,6 +300,21 @@ func unmarshalResponse[T any](respBody []byte) (*T, error) {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 	return &response, nil
+}
+
+// Version API
+
+// GetVersion returns the version of the MLflow server, or an error if it does not exist.
+func (c *Client) GetVersion() (string, error) {
+	if c == nil {
+		return "", fmt.Errorf("mlflow client does not exist")
+	}
+
+	respBody, err := c.doRequestWithoutWorkspace(http.MethodGet, endpointVersion, nil)
+	if err != nil {
+		return "", err
+	}
+	return string(respBody), nil
 }
 
 // Experiments API

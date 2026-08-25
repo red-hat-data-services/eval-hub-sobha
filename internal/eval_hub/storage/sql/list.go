@@ -11,18 +11,17 @@ import (
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
-	se "github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/storage/sql/shared"
 	"github.com/eval-hub/eval-hub/pkg/api"
 )
 
 func getTypeFromTableName(tableName string) string {
 	switch tableName {
-	case shared.TABLE_EVALUATIONS:
+	case shared.TableEvaluations:
 		return "evaluation jobs"
-	case shared.TABLE_PROVIDERS:
+	case shared.TableProviders:
 		return "providers"
-	case shared.TABLE_COLLECTIONS:
+	case shared.TableCollections:
 		return "collections"
 	}
 	return "unknown"
@@ -70,7 +69,7 @@ func listEntities[T api.EvaluationJobResource | api.ProviderResource | api.Colle
 		s.logger.Error(fmt.Sprintf("Failed to list %s", typeName), "error", err)
 		return nil, serviceerrors.NewServiceError(messages.QueryFailed, "Type", typeName, "Error", err.Error())
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	// Process rows (use make so empty result serializes to [] not null)
 	items := make([]T, 0)
@@ -107,15 +106,15 @@ func scanResource[T api.EvaluationJobResource | api.ProviderResource | api.Colle
 	}
 
 	switch tableName {
-	case shared.TABLE_EVALUATIONS:
+	case shared.TableEvaluations:
 		storedEntity := EvaluationJobEntity{}
 		err = json.Unmarshal([]byte(query.EntityJSON), &storedEntity)
 		if err == nil {
 			resource, err := constructEvaluationResource(s.logger, &query, query.Status, &storedEntity)
-			var t T = any(*resource).(T)
+			t := any(*resource).(T)
 			return &t, err
 		}
-	case shared.TABLE_PROVIDERS:
+	case shared.TableProviders:
 		storedEntity := api.ProviderConfig{}
 		err = json.Unmarshal([]byte(query.EntityJSON), &storedEntity)
 		if err == nil {
@@ -123,10 +122,10 @@ func scanResource[T api.EvaluationJobResource | api.ProviderResource | api.Colle
 				Resource:       query.Resource,
 				ProviderConfig: storedEntity,
 			}
-			var t T = any(*resource).(T)
+			t := any(*resource).(T)
 			return &t, nil
 		}
-	case shared.TABLE_COLLECTIONS:
+	case shared.TableCollections:
 		storedEntity := api.CollectionConfig{}
 		err = json.Unmarshal([]byte(query.EntityJSON), &storedEntity)
 		if err == nil {
@@ -134,11 +133,11 @@ func scanResource[T api.EvaluationJobResource | api.ProviderResource | api.Colle
 				Resource:         query.Resource,
 				CollectionConfig: storedEntity,
 			}
-			var t T = any(*resource).(T)
+			t := any(*resource).(T)
 			return &t, nil
 		}
 	default:
-		err = se.NewServiceError(messages.InternalServerError, "Error", fmt.Sprintf("Unknown table name: %s", tableName))
+		err = serviceerrors.NewServiceError(messages.InternalServerError, "Error", fmt.Sprintf("Unknown table name: %s", tableName))
 	}
 
 	return nil, err
@@ -148,17 +147,17 @@ func constructEvaluationResource(logger *slog.Logger, query *shared.EntityQuery,
 	if query == nil {
 		logger.Error("Failed to construct evaluation job resource", "error", "Missing evaluation query")
 		// Post-read validation: no writes done, so do not request rollback.
-		return nil, se.NewServiceError(messages.InternalServerError, "Error", "Evaluation resource query does not exist")
+		return nil, serviceerrors.NewServiceError(messages.InternalServerError, "Error", "Evaluation resource query does not exist")
 	}
 	if evaluationEntity == nil {
 		logger.Error("Failed to construct evaluation job resource", "error", "Evaluation entity does not exist", "id", query.Resource.ID)
 		// Post-read validation: no writes done, so do not request rollback.
-		return nil, se.NewServiceError(messages.InternalServerError, "Error", "Evaluation entity does not exist")
+		return nil, serviceerrors.NewServiceError(messages.InternalServerError, "Error", "Evaluation entity does not exist")
 	}
 	if evaluationEntity.Config == nil {
 		logger.Error("Failed to construct evaluation job resource", "error", "Evaluation config does not exist", "id", query.Resource.ID)
 		// Post-read validation: no writes done, so do not request rollback.
-		return nil, se.NewServiceError(messages.InternalServerError, "Error", "Evaluation config does not exist")
+		return nil, serviceerrors.NewServiceError(messages.InternalServerError, "Error", "Evaluation config does not exist")
 	}
 	if evaluationEntity.Status == nil {
 		evaluationEntity.Status = &api.EvaluationJobStatus{}
@@ -174,6 +173,8 @@ func constructEvaluationResource(logger *slog.Logger, query *shared.EntityQuery,
 	statusObject.State = overAllState
 	statusObject.Message = evaluationEntity.Status.Message
 
+	backfillMetricsSchema(evaluationEntity.Results)
+
 	return &api.EvaluationJobResource{
 		Resource: api.EvaluationResource{
 			Resource:           query.Resource,
@@ -183,4 +184,31 @@ func constructEvaluationResource(logger *slog.Logger, query *shared.EntityQuery,
 		EvaluationJobConfig: *evaluationEntity.Config,
 		Results:             evaluationEntity.Results,
 	}, nil
+}
+
+// backfillMetricsSchema ensures every metric key in benchmark results has a corresponding
+// entry in MetricsSchema. Results stored before metrics_schema was introduced get a
+// default numeric entry for each metric key for backward compatibility.
+func backfillMetricsSchema(results *api.EvaluationJobResults) {
+	if results == nil {
+		return
+	}
+	for i := range results.Benchmarks {
+		b := &results.Benchmarks[i]
+		if len(b.Metrics) == 0 {
+			continue
+		}
+		existing := make(map[string]bool, len(b.MetricsSchema))
+		for _, s := range b.MetricsSchema {
+			existing[s.Name] = true
+		}
+		for k := range b.Metrics {
+			if !existing[k] {
+				b.MetricsSchema = append(b.MetricsSchema, api.MetricSchema{
+					Name: k,
+					Type: api.DefaultResultType,
+				})
+			}
+		}
+	}
 }

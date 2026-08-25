@@ -2,9 +2,13 @@
 
 [![CI](https://github.com/eval-hub/eval-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/eval-hub/eval-hub/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/eval-hub/eval-hub.svg)](https://pkg.go.dev/github.com/eval-hub/eval-hub)
-[![Go Report Card](https://goreportcard.com/badge/github.com/eval-hub/eval-hub)](https://goreportcard.com/report/github.com/eval-hub/eval-hub)
+[![golangci-lint](https://github.com/eval-hub/eval-hub/actions/workflows/golangci-lint.yml/badge.svg)](https://github.com/eval-hub/eval-hub/actions/workflows/golangci-lint.yml)
 [![codecov](https://codecov.io/github/eval-hub/eval-hub/graph/badge.svg?token=LHJACCNC9A)](https://codecov.io/github/eval-hub/eval-hub)
+[![TrustyAI Operator ConfigMap Sync](https://github.com/eval-hub/eval-hub/actions/workflows/check-trustyai-service-operator-configmap-sync.yml/badge.svg)](https://github.com/eval-hub/eval-hub/actions/workflows/check-trustyai-service-operator-configmap-sync.yml)
 [![license](https://img.shields.io/badge/License-Apache2.0-blue.svg?plastic)](https://github.com/eval-hub/eval-hub/blob/main/LICENSE)
+[![Signed release](https://github.com/eval-hub/eval-hub/actions/workflows/signed-release.yml/badge.svg)](https://github.com/eval-hub/eval-hub/actions/workflows/signed-release.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/eval-hub/eval-hub/badge)](https://scorecard.dev/viewer/?uri=github.com/eval-hub/eval-hub)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/13751/badge)](https://www.bestpractices.dev/projects/13751)
 
 A lightweight REST API service for orchestrating LLM evaluations across multiple backends. Written in Go, it routes evaluation requests to frameworks like lm-evaluation-harness, RAGAS, Garak, and GuideLLM orchestrated via a [complementary SDK](https://github.com/eval-hub/eval-hub-sdk), tracks experiments via MLflow, and runs natively on OpenShift.
 
@@ -12,16 +16,16 @@ A lightweight REST API service for orchestrating LLM evaluations across multiple
 
 ![Architecture](docs/images/architecture.svg)
 
-
 The service uses Go's standard `net/http` router, structured logging with zap, Prometheus metrics, and a pluggable storage layer (SQLite for development, PostgreSQL for production). Providers and benchmarks are declared in YAML configuration files shipped with the container image.
 
 ## Quick start
 
 ### Prerequisites
 
-- Go 1.25+
+- Go 1.26+
 - Make
 - Python 3 (for `make test`; used by scripts/grcat for colored output)
+- [uv](https://docs.astral.sh/uv/) (manages the Python venv required by `make start-service` and FVT tests; run `make venv` to create it)
 - Podman (for container builds)
 - Access to an OpenShift or Kubernetes cluster (for deployment)
 
@@ -33,7 +37,22 @@ make build
 ./bin/eval-hub
 ```
 
-The API is available at `http://localhost:8080`. Interactive documentation is served at `/docs`.
+Note that in some cases it may be necessary to exclude certain (newer) dependencies,
+this can be done as shown below in the `go.mod` file:
+
+```mod
+exclude (
+  k8s.io/api v0.36.0
+)
+```
+
+The API is available at `http://localhost:8080`. Verify it is running:
+
+```bash
+curl http://localhost:8080/api/v1/health
+```
+
+Interactive documentation is served at `/docs`.
 
 ### Run in a container
 
@@ -57,6 +76,8 @@ spec:
   env:
     - name: MLFLOW_TRACKING_URI
       value: "http://mlflow:5000"
+    - name: EVALHUB_HARDWARE_PROFILES_NAMESPACE
+      value: "opendatahub"  # or redhat-ods-applications on RHOAI
 ```
 
 Apply the CR to your cluster:
@@ -87,7 +108,6 @@ Run a single test:
 go test -v ./internal/handlers -run TestHandleName
 ```
 
-
 To create a Python wheel distribution of the server for local development and testing:
 
 ```sh
@@ -95,28 +115,94 @@ make cross-compile
 make build-wheel
 ```
 
+### Exposing private functions for tests
+
+Create a file called `export_test.go` in the package under test and re-export symbols needed by `_test.go` files in other packages.
+
 ### Database
 
-SQLite in-memory is the default. For PostgreSQL:
+SQLite in-memory is the default (`database.driver: sqlite` in `config/config.yaml`). To use PostgreSQL locally there are two approaches: a container or a native install. Both use targets in `tests/postgres/Makefile`.
+
+> **Note:** The credentials and auth settings below are for local development and testing only. For production deployments, use strong passwords, TLS, and appropriate authentication mechanisms.
+
+#### Option 1: Container (Podman/Docker)
+
+No system-level install required. The container creates the database, user, and permissions automatically.
 
 ```bash
-make install-postgres && make start-postgres
-make create-database && make create-user && make grant-permissions
+cd tests/postgres
+POSTGRES_PASSWORD=<your-password> make start-postgres-container
 ```
 
-Then set `DB_URL` to a PostgreSQL connection string.
+To stop and remove:
+
+```bash
+cd tests/postgres
+make stop-postgres-container
+make delete-postgres-container
+```
+
+Configure EvalHub in `config/config.yaml`:
+
+```yaml
+database:
+  driver: pgx
+  url: postgres://eval_hub:<your-password>@localhost:5432/eval_hub
+```
+
+Or override via environment variables:
+
+```bash
+export DB_DRIVER=pgx
+export DB_URL="postgres://eval_hub:<your-password>@localhost:5432/eval_hub"
+```
+
+#### Option 2: Native install (Homebrew on macOS, apt on Linux)
+
+```bash
+cd tests/postgres
+make install-postgres
+make start-postgres
+make create-user
+make create-database
+make grant-permissions
+```
+
+To stop:
+
+```bash
+cd tests/postgres
+make stop-postgres
+```
+
+Configure EvalHub in `config/config.yaml` (no password needed with trust/peer auth):
+
+```yaml
+database:
+  driver: pgx
+  url: postgres://eval_hub@localhost:5432/eval_hub
+```
+
+Or override via environment variables:
+
+```bash
+export DB_DRIVER=pgx
+export DB_URL="postgres://eval_hub@localhost:5432/eval_hub"
+```
 
 ## Configuration
 
 Configuration is loaded from `config/config.yaml`, overridden by environment variables and secret files.
 
 | Variable | Purpose | Default |
-|---|---|---|
+| --- | --- | --- |
 | `PORT` | API listen port | `8080` |
+| `DB_DRIVER` | Database driver (`sqlite` or `pgx`) | `sqlite` |
 | `DB_URL` | Database connection string | SQLite in-memory |
 | `MLFLOW_TRACKING_URI` | MLflow tracking server | `http://localhost:5000` |
-| `MLFLOW_INSECURE_SKIP_VERIFY` | Skip TLS verification for MLflow | `false` |
+| `MLFLOW_CA_CERT_PATH` | PEM CA bundle for MLflow TLS verification | (system roots) |
 | `LOG_LEVEL` | Logging level | `INFO` |
+| `EVALHUB_HARDWARE_PROFILES_NAMESPACE` | Platform namespace where OpenDataHub `HardwareProfile` CRs are fetched (Kubernetes runtime). Required for `hardware_config.hardware_profile_name` evaluations; typically `opendatahub` or `redhat-ods-applications`. Set by the TrustyAI Service Operator deployment. | _(unset — hardware profile lookups fail)_ |
 
 Provider configurations live in `config/providers/` as YAML files. The default set includes lm-evaluation-harness (167 benchmarks), RAGAS, Garak, GuideLLM, LightEval, and MTEB.
 
@@ -125,12 +211,14 @@ Provider configurations live in `config/providers/` as YAML files. The default s
 All endpoints are versioned under `/api/v1`. Full specification at [eval-hub.github.io/eval-hub](https://eval-hub.github.io/eval-hub/).
 
 | Endpoint | Methods | Description |
-|---|---|---|
+| --- | --- | --- |
 | `/api/v1/evaluations/jobs` | POST, GET | Create or list evaluation jobs |
 | `/api/v1/evaluations/jobs/{id}` | GET, DELETE | Get status or cancel a job |
 | `/api/v1/evaluations/collections` | GET, POST | List or create benchmark collections |
-| `/api/v1/evaluations/providers` | GET | List registered providers |
-| `/api/v1/health` | GET | Health check |
+| `/api/v1/evaluations/providers` | GET, POST | List or create providers |
+| `/api/v1/evaluations/providers/{id}` | GET, PUT, PATCH, DELETE | Manage a provider |
+| `/api/v1/evaluations/jobs/{id}/events` | POST | Submit job events |
+| `/api/v1/health` | GET | Health check (no identity headers; no build/version fields) |
 | `/metrics` | GET | Prometheus metrics |
 
 Detailed API documentation: [eval-hub.github.io/eval-hub](https://eval-hub.github.io/eval-hub/)
@@ -157,12 +245,11 @@ class MyAdapter(FrameworkAdapter):
         )
 ```
 
-Register the new provider by adding a YAML entry to the providers ConfigMap. No additional services or TCP listeners are required -- adapters run as jobs, not servers. Once registered, the provider and its benchmarks are available through the standard `/api/v1/evaluations/providers` and `/api/v1/evaluations/benchmarks` endpoints.
-
+Register the new provider by adding a YAML entry to the providers ConfigMap. No additional services or TCP listeners are required -- adapters run as jobs, not servers. Once registered, the provider and its benchmarks are available through the standard `/api/v1/evaluations/providers` endpoint.
 
 ## Project structure
 
-```
+```text
 eval-hub/
 ├── cmd/eval_hub/          # Entry point (main binary)
 ├── internal/
@@ -181,9 +268,14 @@ eval-hub/
 └── Makefile               # Build, test, and dev targets
 ```
 
+## Local mode
+
+EvalHub can run evaluations locally without a Kubernetes cluster. See the [local mode guide](https://eval-hub.github.io/guides/local-mode/) for configuration, architecture details, and troubleshooting, and the [local mode tutorial](https://eval-hub.github.io/guides/local-mode-tutorial/) for a step-by-step walkthrough. A self-contained [LightEval example](examples/local-lighteval/) is included in this repository.
+
 ## Further reading
 
 - [API documentation](https://eval-hub.github.io/eval-hub/) -- full endpoint reference
+- [Local mode guide](https://eval-hub.github.io/guides/local-mode/) -- running evaluations without Kubernetes
 - [CONTRIBUTING.md](./CONTRIBUTING.md) -- contribution guidelines
 - [OpenAPI spec](./docs/openapi.yaml) -- machine-readable API definition
 

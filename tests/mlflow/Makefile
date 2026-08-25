@@ -1,52 +1,102 @@
-.PHONY: clean install-mlflow run-mlflow stop-mlflow cls test-godog-server
+.PHONY: help clean init-python install-mlflow start-mlflow stop-mlflow cls test-godog-server test-unit-server
 
-clean:
+# Local Python environment (uv). Isolated from the repo-root .venv used for FVT.
+VENV_DIR ?= .venv
+PYTHON ?= 3.12
+
+MLFLOW_OLD_VERSION ?= 3.8.1
+
+# Fetch the latest stable MLflow version from GitHub Releases.
+# Falls back to a pinned version when the API is unreachable (offline, CI, rate-limited).
+MLFLOW_LATEST_VERSION_FALLBACK := 3.15.1
+ifndef MLFLOW_LATEST_VERSION
+MLFLOW_LATEST_VERSION := $(shell \
+  curl -sf --max-time 5 \
+    https://api.github.com/repos/mlflow/mlflow/releases/latest 2>/dev/null \
+  | grep -o '"tag_name": *"v[^"]*"' \
+  | grep -o '[0-9][0-9.]*')
+ifneq ($(MLFLOW_LATEST_VERSION),)
+$(info Fetched latest MLflow version from GitHub: $(MLFLOW_LATEST_VERSION))
+endif
+endif
+ifeq ($(MLFLOW_LATEST_VERSION),)
+MLFLOW_LATEST_VERSION := $(MLFLOW_LATEST_VERSION_FALLBACK)
+$(info GitHub API unavailable; using fallback MLflow version: $(MLFLOW_LATEST_VERSION))
+endif
+
+MLFLOW_VERSION ?= $(MLFLOW_LATEST_VERSION)
+
+MLFLOW_HOST ?= 127.0.0.1
+MLFLOW_PORT ?= 5000
+MLFLOW_BACKEND_STORE_URI ?= sqlite:///bin/mlflow_$(MLFLOW_PORT).db
+MLFLOW_DEFAULT_ARTIFACT_ROOT ?= ./bin/mlruns_$(MLFLOW_PORT)
+# Proxied artifact uploads (--serve-artifacts) land here, not under DEFAULT_ARTIFACT_ROOT.
+MLFLOW_ARTIFACTS_DESTINATION ?= ./bin/mlartifacts_$(MLFLOW_PORT)
+MLFLOW_TRACKING_URI ?= http://$(MLFLOW_HOST):$(MLFLOW_PORT)
+MLFLOW_ENABLE_WORKSPACES ?= false
+MLFLOW_DISABLE_SECURITY_MIDDLEWARE ?= false
+MLFLOW_LOG_FILE ?= bin/mlflow_$(MLFLOW_PORT).log
+MLFLOW_LOCK_FILE ?= bin/.mlflow.lock
+
+# Exported so _start-mlflow-locked / scripts see the same knobs as make.
+export MLFLOW_VERSION VENV_DIR MLFLOW_HOST MLFLOW_PORT
+export MLFLOW_BACKEND_STORE_URI MLFLOW_DEFAULT_ARTIFACT_ROOT MLFLOW_ARTIFACTS_DESTINATION
+export MLFLOW_ENABLE_WORKSPACES MLFLOW_DISABLE_SECURITY_MIDDLEWARE
+export MLFLOW_LOG_FILE MLFLOW_TRACKING_URI
+
+help: ## Show MLflow dev targets
+	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-22s\033[0m %s\n", $$1, $$2}'
+
+clean: ## Remove bin/ artifacts (DB, logs, mlruns, mlartifacts)
 	@echo "🧹 Cleaning up MLflow server..."
 	@rm -fr bin
+	@rm -fr mlartifacts
 
-## install-mlflow: Download and install MLflow server
-install-mlflow:
-	@echo "📥 Installing MLflow server..."
-	@./scripts/download_mlflow.sh
+init-python: ## Create a local Python virtualenv with uv (required before install-mlflow)
+	@if ! command -v uv >/dev/null 2>&1; then \
+		echo "❌ uv is not installed. Install from https://docs.astral.sh/uv/"; \
+		exit 1; \
+	fi
+	@if [ ! -d "$(VENV_DIR)" ]; then \
+		echo "Creating uv virtual environment at $(VENV_DIR) (Python $(PYTHON))..."; \
+		uv venv $(VENV_DIR) --python $(PYTHON); \
+	else \
+		echo "Virtual environment already exists at $(VENV_DIR)"; \
+	fi
 
-## run-mlflow: Run MLflow server locally in the background
-run-mlflow:
-	@echo "🛑 Stopping MLflow server..."
-	-@make stop-mlflow
-	-@rm -f mlflow.db tests/features/test_mlflow_${MLFLOW_PORT}.db
-	@echo "🚀 Starting MLflow server..."
-	@echo "   Host: $(MLFLOW_HOST)"
-	@echo "   Port: $(MLFLOW_PORT)"
-	@echo "   Backend: $(MLFLOW_BACKEND_STORE_URI)"
-	@echo "   Artifacts: $(MLFLOW_DEFAULT_ARTIFACT_ROOT)"
+install-mlflow: init-python ## Install MLflow into the uv virtualenv
+	@mkdir -p bin
+	@echo "📥 Installing MLflow server (version $(MLFLOW_VERSION))..."
+	@MLFLOW_LOCK_FILE=$(MLFLOW_LOCK_FILE) ./scripts/with_mlflow_lock.sh \
+		env MLFLOW_VERSION=$(MLFLOW_VERSION) VENV_DIR=$(VENV_DIR) ./scripts/download_mlflow.sh
+
+# install + stop-this-port + start must be atomic against the shared venv.
+start-mlflow: init-python ## Run MLflow server locally in the background
+	@mkdir -p bin
+	@MLFLOW_LOCK_FILE=$(MLFLOW_LOCK_FILE) ./scripts/with_mlflow_lock.sh \
+		$(MAKE) _start-mlflow-locked
+
+.PHONY: _start-mlflow-locked
+_start-mlflow-locked:
+	@./scripts/start_mlflow_locked.sh
+
+start-mlflow-with-logs: start-mlflow ## Run MLflow server locally in the background and tail the log file
+	@echo "Tailing the log file:"
 	@echo ""
-	@MLFLOW_HOST=$(MLFLOW_HOST) \
-	 MLFLOW_PORT=$(MLFLOW_PORT) \
-	 MLFLOW_BACKEND_STORE_URI=$(MLFLOW_BACKEND_STORE_URI) \
-	 MLFLOW_DEFAULT_ARTIFACT_ROOT=$(MLFLOW_DEFAULT_ARTIFACT_ROOT) \
-	 ./scripts/run_mlflow.sh
-	@echo "   MLflow server started in background. Use 'make stop-mlflow' to stop it."
-	@echo "" #@echo "   You can use 'make test-godog-server' to run BDD tests with the server automatically."
-	@echo ""
-	@echo "   To use the server in your tests:"
-	@echo "   - Set MLFLOW_TRACKING_URI=http://127.0.0.1:5000 in your test environment"
-	@echo "" # @echo "   - Run tests with 'make test-godog'"
-	@echo ""
-	@echo "   To stop the server:"
-	@echo "   make stop-mlflow"
+	@tail -f $(MLFLOW_LOG_FILE)
 
-## stop-mlflow: Stop MLflow server (if running)
-stop-mlflow:
-	./scripts/stop_mlflow.sh
+stop-mlflow: ## Stop MLflow server on MLFLOW_PORT (if running)
+	@MLFLOW_PORT=$(MLFLOW_PORT) ./scripts/stop_mlflow.sh
 
-MLFLOW_TRACKING_URI ?= http://127.0.0.1:5000
-
-## test-godog-server: Run godog tests with automatic server management
-test-godog-server: run-mlflow ; $(info The MLflow server was successfully started)
+test-godog-server: start-mlflow ; $(info The MLflow server was successfully started) ## Run godog tests with automatic server management
 	@echo "🧪 Running godog BDD tests with test server..."
-	@MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI} go test -v -tags=godog ./...
+	@MLFLOW_TRACKING_URI=$(MLFLOW_TRACKING_URI) go test -v -tags=godog ./...
 	@make stop-mlflow
 
 .PHONY: cls
 cls:
 	printf "\33c\e[3J"
+
+test-unit-server: ## Run MLflow integration unit tests (auto-starts server per case, skips if unavailable)
+	@echo "🧪 Running MLflow integration unit tests..."
+	@go test -v ../../internal/eval_hub/mlflow -run TestMLFlowIntegration -count=1

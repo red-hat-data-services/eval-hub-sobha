@@ -1,27 +1,17 @@
 # Pre-commit configuration for eval-hub
 repos:
-  # Ruff linting and formatting (replaces black)
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.4
-    hooks:
-      - id: ruff
-        args: [--fix, --exit-non-zero-on-fix]
-        exclude: ^examples/api_examples\.ipynb$
-      - id: ruff-format
-        exclude: ^examples/api_examples\.ipynb$
-
   # Standard pre-commit hooks
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
-        exclude: ^docs/.*\.(html|json)$
+        exclude: (\.ipynb$|^docs/.*\.(html|json)$)
       - id: end-of-file-fixer
-        exclude: ^docs/.*\.(html|json)$
+        exclude: (\.ipynb$|^docs/.*\.(html|json)$)
       - id: check-yaml
         args: [--allow-multiple-documents]
       - id: check-json
-        exclude: ^(examples/api_examples\.ipynb|\.vscode/.*)$
+        exclude: (\.ipynb$|^\.vscode/)
       - id: check-toml
       - id: check-merge-conflict
       - id: check-added-large-files
@@ -33,7 +23,7 @@ repos:
         stages: [pre-push]
 
   - repo: https://github.com/commitizen-tools/commitizen
-    rev: v4.13.9
+    rev: v4.17.0
     hooks:
       - id: commitizen
         stages: [commit-msg]
@@ -41,25 +31,6 @@ repos:
   # Local checks
   - repo: local
     hooks:
-      - id: mypy-check
-        name: mypy type checking
-        #  run with uv
-        entry: uv
-        args: [run, mypy, --exclude, "python-server/(build|setup\\.py)", python-server/]
-        language: system
-        types: [python]
-        pass_filenames: false
-        files: ^python-server/
-
-      - id: pytest-unit
-        name: unit tests
-        entry: bash
-        args: [-c, 'if [ -d python-server/tests ]; then uv run pytest python-server/tests/ -m "unit" --tb=short -q; else echo "Skipping: python-server/tests/ not found"; fi']
-        language: system
-        types: [python]
-        pass_filenames: false
-        files: ^python-server/
-
       - id: go-test
         name: go unit and integration tests
         entry: make
@@ -67,3 +38,15 @@ repos:
         language: system
         types: [go]
         pass_filenames: false
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.0
+    hooks:
+      - id: gitleaks
+  - repo: https://github.com/golangci/golangci-lint
+    rev: v2.12.2
+    hooks:
+      - id: golangci-lint
+#  - repo: https://github.com/shellcheck-py/shellcheck-py
+#    rev: v0.11.0.1
+#    hooks:
+#      - id: shellcheck

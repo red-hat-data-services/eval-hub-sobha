@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
@@ -17,6 +18,27 @@ import (
 	"github.com/eval-hub/eval-hub/pkg/mlflowclient"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
+
+const workspaceProbeTimeout = 5 * time.Second
+
+func SetupMLFlowClient(config *config.Config, logger *slog.Logger) (*mlflowclient.Client, string, string, error) {
+	mlflowClient, err := NewMLFlowClient(config, logger)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if mlflowClient == nil {
+		// this is the case when no tracking URI is set
+		return nil, "", "", nil
+	}
+	serverVersion, err := mlflowClient.GetVersion()
+	if err != nil {
+		// for now a failure to get the mlflow server version will not stop the server startup
+		// because maybe the port is not yet ready or the server is not yet running
+		logger.Warn("Failed to get MLFlow server version", "error", err.Error())
+	}
+	// if we get here then we have a valid tracking URI
+	return mlflowClient, config.MLFlow.TrackingURI, serverVersion, nil
+}
 
 func NewMLFlowClient(config *config.Config, logger *slog.Logger) (*mlflowclient.Client, error) {
 	url := ""
@@ -54,11 +76,6 @@ func NewMLFlowClient(config *config.Config, logger *slog.Logger) (*mlflowclient.
 			logger.Info("Loaded MLflow CA certificate", "path", config.MLFlow.CACertPath)
 		}
 
-		if config.MLFlow.InsecureSkipVerify {
-			tlsConfig.InsecureSkipVerify = true
-			logger.Warn("MLflow TLS certificate verification is disabled")
-		}
-
 		config.MLFlow.TLSConfig = tlsConfig
 	}
 
@@ -80,22 +97,15 @@ func NewMLFlowClient(config *config.Config, logger *slog.Logger) (*mlflowclient.
 	//   2. Static token (WithToken) — for local development without a token file.
 	// At runtime, the token file takes precedence over the static token.
 	tokenPath := config.MLFlow.TokenPath
-	if tokenPath == "" {
-		tokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-	}
 	// Always configure the token path; resolveAuthToken handles transient
 	// absence at request time (e.g. projected volume not yet mounted).
-	client = client.WithTokenPath(tokenPath)
-	logger.Info("MLflow auth token path configured (per-request reading)", "path", tokenPath)
+	if tokenPath != "" {
+		client = client.WithTokenPath(tokenPath)
+		logger.Info("MLflow auth token path configured (per-request reading)", "path", tokenPath)
+	}
 	if config.MLFlow.Token != "" {
 		client = client.WithToken(config.MLFlow.Token)
-		logger.Info("MLflow static auth token configured (fallback)")
-	}
-
-	// Set workspace if configured
-	if config.MLFlow.Workspace != "" {
-		client = client.WithWorkspace(config.MLFlow.Workspace)
-		logger.Info("MLflow workspace configured", "workspace", config.MLFlow.Workspace)
+		logger.Info("MLflow static auth token configured")
 	}
 
 	if config.IsOTELEnabled() {
@@ -107,12 +117,38 @@ func NewMLFlowClient(config *config.Config, logger *slog.Logger) (*mlflowclient.
 		logger.Info("Enabled OTEL transport for MLFlow client")
 	}
 
+	probeCtx, cancel := context.WithTimeout(context.Background(), workspaceProbeTimeout)
+	defer cancel()
+
+	workspacesEnabled, err := client.WithContext(probeCtx).ProbeWorkspacesEnabled()
+	if err != nil {
+		logger.Warn(
+			"Could not probe MLflow workspace support; workspace headers will not be sent",
+			"error", err.Error(),
+		)
+		workspacesEnabled = false
+	}
+	client = client.WithWorkspacesSupport(workspacesEnabled)
+	logger.Info("MLflow workspace support probed", "workspaces_enabled", workspacesEnabled)
+
+	if config.MLFlow.Workspace != "" {
+		if workspacesEnabled {
+			client = client.WithWorkspace(config.MLFlow.Workspace)
+			logger.Info("MLflow workspace configured", "workspace", config.MLFlow.Workspace)
+		} else {
+			logger.Warn(
+				"MLFLOW_WORKSPACE is set but the MLflow server does not support workspaces; ignoring",
+				"workspace", config.MLFlow.Workspace,
+			)
+		}
+	}
+
 	logger.Info("MLFlow tracking enabled", "mlflow_experiment_url", client.GetExperimentsURL())
 
 	return client, nil
 }
 
-func injectEvaluationJobTags(jobId string, evaluation *api.EvaluationJobConfig) []api.ExperimentTag {
+func injectEvaluationJobTags(jobID string, evaluation *api.EvaluationJobConfig) []api.ExperimentTag {
 	if evaluation.Experiment != nil {
 		tags := evaluation.Experiment.Tags
 		if tags == nil {
@@ -138,15 +174,20 @@ func injectEvaluationJobTags(jobId string, evaluation *api.EvaluationJobConfig) 
 		}
 		tags = append(tags, api.ExperimentTag{
 			Key:   "evaluation_job_id",
-			Value: jobId,
+			Value: jobID,
 		})
 		return tags
 	}
 	return []api.ExperimentTag{}
 }
 
-func GetOrCreateExperimentID(mlflowClient *mlflowclient.Client, jobConfig *api.EvaluationJobConfig, jobId string) (experimentID string, experimentURL string, err error) {
-	if jobConfig.Experiment == nil || jobConfig.Experiment.Name == "" {
+// HasExperimentName is true when the job config has a non-empty MLflow experiment name.
+func HasExperimentName(jobConfig *api.EvaluationJobConfig) bool {
+	return jobConfig.Experiment != nil && strings.TrimSpace(jobConfig.Experiment.Name) != ""
+}
+
+func GetOrCreateExperimentID(mlflowClient *mlflowclient.Client, jobConfig *api.EvaluationJobConfig, jobID string) (experimentID string, experimentURL string, err error) {
+	if !HasExperimentName(jobConfig) {
 		return "", "", nil
 	}
 
@@ -156,35 +197,21 @@ func GetOrCreateExperimentID(mlflowClient *mlflowclient.Client, jobConfig *api.E
 		return "", "", serviceerrors.NewServiceError(messages.MLFlowRequiredForExperiment)
 	}
 
-	mlflowExperiment, err := mlflowClient.GetExperimentByName(jobConfig.Experiment.Name)
-	if err != nil {
-		if !mlflowclient.IsResourceDoesNotExistError(err) {
-			// This is some other error than "resource does not exist" so report it as an error
-			return "", "", serviceerrors.NewServiceError(messages.MLFlowRequestFailed, "Error", err.Error())
-		}
+	if err := mlflowClient.EnsureWorkspace(); err != nil {
+		return "", "", serviceerrors.NewServiceError(messages.MLFlowRequestFailed, "Error", err.Error())
 	}
 
-	if mlflowExperiment != nil && mlflowExperiment.Experiment.LifecycleStage == "active" && mlflowExperiment.Experiment.ExperimentID != "" {
-		mlflowClient.GetLogger().Info("Found active experiment", "experiment_name", jobConfig.Experiment.Name, "experiment_id", mlflowExperiment.Experiment.ExperimentID)
-		// we found an active experiment with the given name so return the ID
-		return mlflowExperiment.Experiment.ExperimentID, mlflowClient.GetExperimentsURL(), nil
-	}
-
-	// There is a possibility that the experiment was created between the get and the create
-	// but we do not consider this worth taking into account as it is very unlikely to happen.
-
-	// create a new experiment as we did not find an active experiment with the given name
-	tags := injectEvaluationJobTags(jobId, jobConfig)
+	tags := injectEvaluationJobTags(jobID, jobConfig)
 	req := mlflowclient.CreateExperimentRequest{
 		Name:             jobConfig.Experiment.Name,
 		ArtifactLocation: jobConfig.Experiment.ArtifactLocation,
 		Tags:             tags,
 	}
-	resp, err := mlflowClient.CreateExperiment(&req)
+	mlflowExperiment, err := mlflowClient.GetOrCreateExperiment(&req)
 	if err != nil {
 		return "", "", serviceerrors.NewServiceError(messages.MLFlowRequestFailed, "Error", err.Error())
 	}
 
-	mlflowClient.GetLogger().Info("Created new experiment", "experiment_name", jobConfig.Experiment.Name, "experiment_id", resp.ExperimentID)
-	return resp.ExperimentID, mlflowClient.GetExperimentsURL(), nil
+	mlflowClient.GetLogger().Info("Resolved experiment", "experiment_name", jobConfig.Experiment.Name, "experiment_id", mlflowExperiment.Experiment.ExperimentID)
+	return mlflowExperiment.Experiment.ExperimentID, mlflowClient.GetExperimentsURL(), nil
 }

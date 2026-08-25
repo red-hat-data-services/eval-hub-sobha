@@ -188,10 +188,8 @@ cython_debug/
 #  you could uncomment the following to ignore the entire vscode folder
 # .vscode/
 # Keep .vscode/extensions.json
-.vscode/launch.json
-
-# Ruff stuff:
-.ruff_cache/
+.vscode/
+!.vscode/extensions.json
 
 # PyPI configuration file
 .pypirc
@@ -207,12 +205,6 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
-.idea/.gitignore
-.idea/eval-hub.iml
-.idea/misc.xml
-.idea/modules.xml
-.idea/vcs.xml
-.idea/inspectionProfiles/profiles_settings.xml
 
 # KFP generated pipeline files
 containers/**/*_pipeline.yaml
@@ -246,9 +238,28 @@ node_modules/
 # MLflow
 mlflow.db
 mlruns/
+mlartifacts/
 mlflow.log
+
 .idea/
 .serena/
 
-# Claude - for now this is ignored - later we may want to share this
-.claude/
+# Claude - for now everything is ignored except certain skills.
+# Ignore contents (not the directory itself) so negation can re-include paths.
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/golang-version-update/
+.claude/skills/golang-version-update/*
+!.claude/skills/golang-version-update/SKILL.md
+!.claude/skills/release-notes/
+.claude/skills/release-notes/*
+!.claude/skills/release-notes/SKILL.md
+!.claude/skills/golang-version-update/fetch-go-toolset-tags.sh
+!.claude/skills/release-notes/template.md
+
+.agentready/
+
+tests/mcp/vscode/test-scripts/reports/
+
+internal/eval_runtime_sidecar/handlers/testdata/fuzz/

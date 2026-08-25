@@ -5,16 +5,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/constants"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/metrics"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/runtimes/shared"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
+	"github.com/eval-hub/eval-hub/internal/safefile"
 	"github.com/eval-hub/eval-hub/pkg/api"
 )
 
@@ -25,12 +30,14 @@ type jobTracker interface {
 	registerJob(jobID string)
 	addPID(jobID string, pid int)
 	cancelJob(jobID string)
+	isCancelled(jobID string) bool
 }
 
 // pidTracker tracks running subprocess PIDs per job so they can be killed on cancel.
 type pidTracker struct {
-	mu   sync.Mutex
-	pids map[string][]int // jobID -> list of PIDs
+	mu        sync.Mutex
+	pids      map[string][]int // jobID -> list of PIDs
+	cancelled map[string]bool  // jobs cancelled before all PIDs arrived
 }
 
 func (jr *pidTracker) registerJob(jobID string) {
@@ -42,58 +49,107 @@ func (jr *pidTracker) registerJob(jobID string) {
 func (jr *pidTracker) addPID(jobID string, pid int) {
 	jr.mu.Lock()
 	defer jr.mu.Unlock()
+	if jr.cancelled[jobID] {
+		_ = killProcessGroup(pid)
+		return
+	}
 	jr.pids[jobID] = append(jr.pids[jobID], pid)
 }
 
 // cancelJob sends SIGKILL to the process group of every tracked PID for the
-// job and removes the job's entry from the tracker. It is idempotent: calling
-// it for an unknown or already-cancelled job is a no-op.
+// job and removes the job's entry from the tracker. Any PIDs registered after
+// this call via addPID will be killed immediately. Calling cancelJob for an
+// unknown or already-cancelled job is a no-op.
 func (jr *pidTracker) cancelJob(jobID string) {
 	jr.mu.Lock()
 	defer jr.mu.Unlock()
 	if pids, ok := jr.pids[jobID]; ok {
 		for _, pid := range pids {
-			// Kill the entire process group (negative PID).
 			_ = killProcessGroup(pid)
 		}
 		delete(jr.pids, jobID)
 	}
+	jr.cancelled[jobID] = true
+}
+
+func (jr *pidTracker) isCancelled(jobID string) bool {
+	jr.mu.Lock()
+	defer jr.mu.Unlock()
+	return jr.cancelled[jobID]
 }
 
 type LocalRuntime struct {
-	logger  *slog.Logger
-	ctx     context.Context
-	tracker jobTracker
+	logger               *slog.Logger
+	ctx                  context.Context
+	tracker              jobTracker
+	callbackURL          *string
+	sidecarBaseURL       string                     // non-empty when local sidecar mode is active
+	sidecarModelDefaults *config.SidecarModelConfig // model proxy defaults from config; may be nil
 }
 
 func NewLocalRuntime(
 	logger *slog.Logger,
+	serviceConfig *config.Config,
 ) (abstractions.Runtime, error) {
+	var sidecarBaseURL string
+	var sidecarModelDefaults *config.SidecarModelConfig
+	if serviceConfig != nil && serviceConfig.Sidecar != nil && serviceConfig.Sidecar.LocalMode && serviceConfig.Sidecar.BaseURL != "" {
+		sidecarBaseURL = serviceConfig.Sidecar.BaseURL
+		sidecarModelDefaults = serviceConfig.Sidecar.Model
+	}
 	return &LocalRuntime{
-		logger:  logger,
-		tracker: &pidTracker{pids: make(map[string][]int)},
+		logger:               logger,
+		callbackURL:          buildCallbackURL(serviceConfig),
+		sidecarBaseURL:       sidecarBaseURL,
+		sidecarModelDefaults: sidecarModelDefaults,
+		tracker: &pidTracker{
+			pids:      make(map[string][]int),
+			cancelled: make(map[string]bool),
+		},
 	}, nil
+}
+
+func buildCallbackURL(serviceConfig *config.Config) *string {
+	if serviceConfig == nil || serviceConfig.Service == nil || serviceConfig.Service.Port <= 0 {
+		return nil
+	}
+	host := serviceConfig.Service.Host
+	if host == "" {
+		host = "localhost"
+	}
+	scheme := "http"
+	if serviceConfig.Service.TLSEnabled() {
+		scheme = "https"
+	}
+	u := fmt.Sprintf("%s://%s:%d", scheme, host, serviceConfig.Service.Port)
+	return &u
 }
 
 func (r *LocalRuntime) WithLogger(logger *slog.Logger) abstractions.Runtime {
 	return &LocalRuntime{
-		logger:  logger,
-		ctx:     r.ctx,
-		tracker: r.tracker,
+		logger:               logger,
+		ctx:                  r.ctx,
+		tracker:              r.tracker,
+		callbackURL:          r.callbackURL,
+		sidecarBaseURL:       r.sidecarBaseURL,
+		sidecarModelDefaults: r.sidecarModelDefaults,
 	}
 }
 
 func (r *LocalRuntime) WithContext(ctx context.Context) abstractions.Runtime {
 	return &LocalRuntime{
-		logger:  r.logger,
-		ctx:     ctx,
-		tracker: r.tracker,
+		logger:               r.logger,
+		ctx:                  ctx,
+		tracker:              r.tracker,
+		callbackURL:          r.callbackURL,
+		sidecarBaseURL:       r.sidecarBaseURL,
+		sidecarModelDefaults: r.sidecarModelDefaults,
 	}
 }
 
 func (r *LocalRuntime) RunEvaluationJob(
 	evaluation *api.EvaluationJobResource,
-	benchmarks []api.BenchmarkConfig,
+	benchmarks []api.EvaluationBenchmarkConfig,
 	storage abstractions.RuntimeStorage,
 ) error {
 	if r.ctx == nil {
@@ -111,14 +167,29 @@ func (r *LocalRuntime) RunEvaluationJob(
 
 	r.tracker.registerJob(jobID)
 
-	var callbackURL *string
-	if serviceURL := os.Getenv("SERVICE_URL"); serviceURL != "" {
-		callbackURL = &serviceURL
+	callbackURL := r.callbackURL
+	if r.sidecarEnabled() {
+		if evaluation.Model != nil && evaluation.Model.Auth != nil && evaluation.Model.Auth.SecretRef != "" {
+			parsed, err := url.Parse(evaluation.Model.Auth.SecretRef)
+			if err != nil {
+				return serviceerrors.NewServiceError(messages.InvalidSecretRefURIParse,
+					"SecretRef", evaluation.Model.Auth.SecretRef, "Detail", err.Error())
+			}
+			// Only the file:/// form (empty authority, non-empty path) is accepted.
+			if parsed.Scheme != "file" || parsed.Host != "" || parsed.Opaque != "" || parsed.Path == "" || parsed.OmitHost {
+				return serviceerrors.NewServiceError(messages.InvalidSecretRefURI, "SecretRef", evaluation.Model.Auth.SecretRef)
+			}
+		}
+		if err := r.writeSidecarJobInfo(evaluation); err != nil {
+			return fmt.Errorf("write sidecar job info: %w", err)
+		}
+		callbackURL = &r.sidecarBaseURL
 	}
 
 	for i, bench := range benchmarks {
 		go func() {
 			if err := r.runBenchmark(jobID, bench, i, evaluation, callbackURL, storage); err != nil {
+				metrics.RecordBenchmarkRuntimeError(r.ctx, r.Name())
 				r.logger.Error(
 					"local runtime benchmark launch failed",
 					"error", err,
@@ -141,7 +212,7 @@ func (r *LocalRuntime) RunEvaluationJob(
 // prevent zombies.
 func (r *LocalRuntime) runBenchmark(
 	jobID string,
-	bench api.BenchmarkConfig,
+	bench api.EvaluationBenchmarkConfig,
 	benchmarkIndex int,
 	evaluation *api.EvaluationJobResource,
 	callbackURL *string,
@@ -155,16 +226,30 @@ func (r *LocalRuntime) runBenchmark(
 		return serviceerrors.NewServiceError(messages.LocalRuntimeNotEnabled, "ProviderID", bench.ProviderID)
 	}
 
+	if r.tracker.isCancelled(jobID) {
+		return nil
+	}
+
 	// Build job spec JSON using shared logic
 	spec, err := shared.BuildJobSpec(evaluation, bench.ProviderID, &bench, benchmarkIndex, callbackURL)
 	if err != nil {
 		return fmt.Errorf("build job spec: %w", err)
 	}
 
+	if r.sidecarEnabled() && spec.Model != nil && spec.Model.URL != "" {
+		modelCopy := *spec.Model
+		rewrittenURL, err := shared.RewriteModelURLForLocalSidecar(r.sidecarBaseURL, jobID, modelCopy.URL)
+		if err != nil {
+			return fmt.Errorf("rewrite model URL for sidecar: %w", err)
+		}
+		modelCopy.URL = rewrittenURL
+		spec.Model = &modelCopy
+	}
+
 	// Create output directory: /tmp/evalhub-jobs/<job_id>/<benchmark_index>/<provider_id>/<benchmark_id>/
 	jobDir := filepath.Join(localJobsBaseDir, jobID, fmt.Sprintf("%d", benchmarkIndex), bench.ProviderID, bench.ID)
 	metaDir := filepath.Join(jobDir, "meta")
-	if err := os.MkdirAll(metaDir, 0755); err != nil {
+	if err := os.MkdirAll(metaDir, 0o750); err != nil {
 		return fmt.Errorf("create meta directory: %w", err)
 	}
 
@@ -175,7 +260,7 @@ func (r *LocalRuntime) runBenchmark(
 
 	// Write job.json
 	jobSpecPath := filepath.Join(metaDir, "job.json")
-	if err := os.WriteFile(jobSpecPath, []byte(specJSON), 0644); err != nil {
+	if err := os.WriteFile(jobSpecPath, []byte(specJSON), 0o600); err != nil {
 		return fmt.Errorf("write job spec: %w", err)
 	}
 
@@ -195,6 +280,7 @@ func (r *LocalRuntime) runBenchmark(
 
 	// Build command using shell interpretation
 	command := provider.Runtime.Local.Command
+	// G204 -- local runtime executes provider-defined commands by design
 	cmd := exec.Command("sh", "-c", command)
 	// Setpgid places the child in its own process group (PGID = child PID).
 	// This is critical for two reasons:
@@ -209,6 +295,7 @@ func (r *LocalRuntime) runBenchmark(
 	// Set environment variables
 	cmd.Env = append(os.Environ(),
 		fmt.Sprintf("EVALHUB_JOB_SPEC_PATH=%s", absJobSpecPath),
+		"EVALHUB_MODE=local",
 	)
 	for _, envVar := range provider.Runtime.Local.Env {
 		if envVar.Name != "" {
@@ -218,7 +305,7 @@ func (r *LocalRuntime) runBenchmark(
 
 	// Capture stdout/stderr to log file
 	logFilePath := filepath.Join(jobDir, "jobrun.log")
-	logFile, err := os.Create(logFilePath)
+	logFile, err := safefile.Create(jobDir, "jobrun.log")
 	if err != nil {
 		return fmt.Errorf("create log file: %w", err)
 	}
@@ -236,7 +323,7 @@ func (r *LocalRuntime) runBenchmark(
 
 	// Start the process
 	if err := cmd.Start(); err != nil {
-		logFile.Close()
+		_ = logFile.Close()
 		return fmt.Errorf("start local process: %w", err)
 	}
 
@@ -244,7 +331,7 @@ func (r *LocalRuntime) runBenchmark(
 	r.tracker.addPID(jobID, pid)
 
 	// Close the log file — the child process has its own fd copy.
-	logFile.Close()
+	_ = logFile.Close()
 
 	r.logger.Info(
 		"local runtime process started",
@@ -269,13 +356,20 @@ func (r *LocalRuntime) runBenchmark(
 	// macOS, and Windows, cmd.Wait() serves as the portable solution.
 	_ = cmd.Wait()
 
+	// If the job was cancelled while this goroutine was running, the directory
+	// may have been recreated after DeleteEvaluationJobResources already
+	// cleaned it up. Remove it now to prevent orphaned directories.
+	if r.tracker.isCancelled(jobID) {
+		_ = os.RemoveAll(filepath.Join(localJobsBaseDir, jobID))
+	}
+
 	return nil
 }
 
 // failBenchmark updates storage to mark a benchmark as failed.
 func (r *LocalRuntime) failBenchmark(
 	jobID string,
-	bench api.BenchmarkConfig,
+	bench api.EvaluationBenchmarkConfig,
 	benchmarkIndex int,
 	storage abstractions.RuntimeStorage,
 	errMsg string,
@@ -289,10 +383,10 @@ func (r *LocalRuntime) failBenchmark(
 			ID:             bench.ID,
 			BenchmarkIndex: benchmarkIndex,
 			Status:         api.StateFailed,
-			ErrorMessage: &api.MessageInfo{
+			ErrorMessage: api.WithMessageOrigin(&api.MessageInfo{
 				Message:     errMsg,
-				MessageCode: constants.MESSAGE_CODE_EVALUATION_JOB_FAILED,
-			},
+				MessageCode: constants.MessageCodeEvaluationJobFailed,
+			}, api.MessageOriginServer),
 		},
 	}
 	if updateErr := storage.UpdateEvaluationJob(jobID, runStatus); updateErr != nil {
@@ -305,6 +399,42 @@ func (r *LocalRuntime) failBenchmark(
 			"provider_id", bench.ProviderID,
 		)
 	}
+}
+
+func (r *LocalRuntime) sidecarEnabled() bool {
+	return r.sidecarBaseURL != ""
+}
+
+func (r *LocalRuntime) writeSidecarJobInfo(evaluation *api.EvaluationJobResource) error {
+	var modelConfig *config.SidecarModelConfig
+	modelURL := strings.TrimSpace(evaluation.Model.URL)
+	if modelURL != "" {
+		modelConfig = &config.SidecarModelConfig{
+			URL:         modelURL,
+			HTTPTimeout: shared.DefaultModelHTTPTimeout,
+		}
+		if r.sidecarModelDefaults != nil {
+			if r.sidecarModelDefaults.HTTPTimeout > 0 {
+				modelConfig.HTTPTimeout = r.sidecarModelDefaults.HTTPTimeout
+			}
+			modelConfig.InsecureSkipVerify = r.sidecarModelDefaults.InsecureSkipVerify
+		}
+		if evaluation.Model.Auth != nil && evaluation.Model.Auth.SecretRef != "" {
+			modelConfig.AuthSecretMountPath = evaluation.Model.Auth.SecretRef
+		}
+	}
+
+	info := &shared.SidecarJobInfo{Model: modelConfig}
+	infoPath, err := shared.WriteSidecarJobInfo(localJobsBaseDir, evaluation.Resource.ID, info)
+	if err != nil {
+		return err
+	}
+	r.logger.Info(
+		"sidecar job info written",
+		"job_id", evaluation.Resource.ID,
+		"path", infoPath,
+	)
+	return nil
 }
 
 func (r *LocalRuntime) DeleteEvaluationJobResources(evaluation *api.EvaluationJobResource) error {
@@ -329,4 +459,8 @@ func (r *LocalRuntime) DeleteEvaluationJobResources(evaluation *api.EvaluationJo
 
 func (r *LocalRuntime) Name() string {
 	return "local"
+}
+
+func (r *LocalRuntime) ValidateHardwareProfiles(_ []api.EvaluationBenchmarkConfig) error {
+	return nil
 }

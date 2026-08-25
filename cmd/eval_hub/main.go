@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
+	"io"
 	"log"
 	"log/slog"
 
@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/eval-hub/eval-hub/auth"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/metrics"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/mlflow"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/runtimes"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/server"
@@ -26,11 +26,13 @@ import (
 
 var (
 	// Version can be set during the compilation
-	Version string = "0.3.0"
+	Version string = "1.0.2"
 	// Build is set during the compilation
 	Build string
 	// BuildDate is set during the compilation
 	BuildDate string
+	// GitHash is set during the compilation
+	GitHash string
 )
 
 type Args struct {
@@ -57,13 +59,18 @@ func args() Args {
 func main() {
 	args := args()
 
+	startUpFailed := func(conf *config.Config, err error, msg string, logger *slog.Logger) {
+		server.HandleStartupFailure(conf, args.LocalMode, err, msg, logger)
+		log.Fatal(err)
+	}
+
 	logger, logShutdown, err := logging.NewLogger()
 	if err != nil {
 		// we do this as no point trying to continue
 		startUpFailed(nil, err, "Failed to create service logger", logging.FallbackLogger())
 	}
 
-	serviceConfig, err := config.LoadConfig(logger, Version, Build, BuildDate, args.ConfigDir)
+	serviceConfig, err := config.LoadConfig(logger, Version, Build, BuildDate, GitHash, args.ConfigDir)
 	if err != nil {
 		// we do this as no point trying to continue
 		startUpFailed(nil, err, "Failed to create service config", logger)
@@ -72,7 +79,10 @@ func main() {
 	serviceConfig.Service.LocalMode = args.LocalMode
 
 	// set up the validator
-	validate := validation.NewValidator()
+	validate, err := validation.NewValidator()
+	if err != nil {
+		startUpFailed(serviceConfig, err, "Failed to create validator", logger)
+	}
 
 	// set up the provider configs
 	providerConfigs, err := config.LoadProviderConfigs(logger, validate, args.ConfigDir)
@@ -88,8 +98,37 @@ func main() {
 		startUpFailed(serviceConfig, err, "Failed to create collection configs", logger)
 	}
 
+	// setup OTEL before storage so DB metrics can register against the MeterProvider
+	var otelShutdown func(context.Context) error
+	if serviceConfig.IsOTELEnabled() {
+		shutdown, err := otel.SetupOTEL(context.Background(), serviceConfig.OTEL, logger, serviceConfig.IsPrometheusEnabled())
+		if err != nil {
+			startUpFailed(serviceConfig, err, "Failed to setup OTEL", logger)
+		}
+		otelShutdown = shutdown
+		if serviceConfig.IsOTELLogsEnabled() {
+			logger = otel.BridgeSlogToOTEL(logger)
+		}
+	}
+	if serviceConfig.OTEL != nil && serviceConfig.OTEL.EnableJobContainerLogs && !serviceConfig.IsOTELLogsEnabled() {
+		logger.Warn("otel.enable_job_container_logs requires otel.enable_logs; container log export is disabled")
+	}
+
+	if serviceConfig.IsOTELMetricsEnabled() {
+		if err := metrics.Init(); err != nil {
+			startUpFailed(serviceConfig, err, "Failed to initialize OTEL metrics", logger)
+		}
+	}
+
 	// set up the storage
-	storage, err := storage.NewStorage(serviceConfig.Database, collectionConfigs, providerConfigs, serviceConfig.IsOTELStorageScansEnabled(), logger)
+	storage, err := storage.NewStorage(
+		serviceConfig.Database,
+		collectionConfigs,
+		providerConfigs,
+		serviceConfig.IsOTELStorageScansEnabled(),
+		serviceConfig.IsOTELMetricsEnabled(),
+		logger,
+	)
 	if err != nil {
 		// we do this as no point trying to continue
 		startUpFailed(serviceConfig, err, "Failed to create storage", logger)
@@ -102,36 +141,15 @@ func main() {
 	}
 	logger.Info("Runtime created", "runtime", runtime.Name())
 
-	mlflowClient, err := mlflow.NewMLFlowClient(serviceConfig, logger)
+	// setup mlflow client if there is a tracking URI set
+	mlflowClient, mlflowTrackingURI, mlflowServerVersion, err := mlflow.SetupMLFlowClient(serviceConfig, logger)
 	if err != nil {
 		startUpFailed(serviceConfig, err, "Failed to create MLFlow client", logger)
-	}
-
-	// setup OTEL
-	var otelShutdown func(context.Context) error
-	if serviceConfig.IsOTELEnabled() {
-		// TODO CHECK TO SEE WHY WE HAVE TO PASS IN A CONTEXT HERE
-		shutdown, err := otel.SetupOTEL(context.Background(), serviceConfig.OTEL, logger)
-		if err != nil {
-			// we do this as no point trying to continue
-			startUpFailed(serviceConfig, err, "Failed to setup OTEL", logger)
-		}
-		otelShutdown = shutdown
-	}
-
-	// setup authentication and authorization
-	var authConfig *auth.AuthConfig = nil
-	if serviceConfig.IsAuthenticationEnabled() {
-		authConfig, err = config.LoadAuthConfig(logger, args.ConfigDir)
-		if err != nil {
-			startUpFailed(serviceConfig, err, "Failed to setup authentication and authorization", logger)
-		}
 	}
 
 	// create the server
 	srv, err := server.NewServer(logger,
 		serviceConfig,
-		authConfig,
 		storage,
 		validate,
 		runtime,
@@ -139,33 +157,59 @@ func main() {
 
 	if err != nil {
 		// we do this as no point trying to continue
-		startUpFailed(serviceConfig, err, "Failed to create server", logger)
+		startUpFailed(serviceConfig, err, "Failed to create API server", logger)
+	}
+
+	// Create the metrics server if Prometheus is enabled
+	var metricsSrv *server.MetricsServer
+	if serviceConfig.IsPrometheusEnabled() {
+		metricsSrv = server.NewMetricsServer(logger, serviceConfig.Prometheus)
 	}
 
 	// log the start up details
-	logger.Info("Server starting",
+	metricsPort := 0
+	if metricsSrv != nil {
+		metricsPort = metricsSrv.GetPort()
+	}
+	logger.Info("API Server starting",
 		"server_port", srv.GetPort(),
+		"metrics_port", metricsPort,
 		"version", serviceConfig.Service.Version,
 		"build", serviceConfig.Service.Build,
 		"build_date", serviceConfig.Service.BuildDate,
+		"git_hash", serviceConfig.Service.GitHash,
 		"validator", validate != nil,
 		"local", serviceConfig.Service.LocalMode,
 		"tls", serviceConfig.Service.TLSEnabled(),
 		"mlflow_tracking", mlflowClient != nil,
+		"mlflow_tracking_uri", mlflowTrackingURI,
+		"mlflow_server_version", mlflowServerVersion,
 		"otel", serviceConfig.IsOTELEnabled(),
+		"otel_storage_scans", serviceConfig.IsOTELStorageScansEnabled(),
 		"prometheus", serviceConfig.IsPrometheusEnabled(),
-		"authentication", serviceConfig.IsAuthenticationEnabled(),
 	)
+
+	// Start config watcher to reload system providers and collections on file changes
+	watcherDone, watcherCancel := config.SetupWatcher(logger, validate, storage, args.ConfigDir)
+
+	// Start metrics server in a goroutine
+	if metricsSrv != nil {
+		go func() {
+			if err := metricsSrv.Start(); err != nil {
+				logger.Error("Metrics server failed", "error", err.Error())
+			}
+		}()
+	}
 
 	// Start server in a goroutine
 	go func() {
 		if err := srv.Start(); err != nil {
 			// we do this as no point trying to continue
 			if errors.Is(err, &server.ServerClosedError{}) {
-				logger.Info("Server closed gracefully")
+				logger.Info("API Server closed gracefully")
 				return
 			}
-			startUpFailed(serviceConfig, err, "Server failed to start", logger)
+			startUpFailed(serviceConfig, err, "API Server failed to start", logger)
 		}
 	}()
 
@@ -174,41 +218,51 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
+	// Stop config watcher
+	logger.Info("Shutting down API config watcher...")
+	watcherCancel()
+	<-watcherDone // Wait for Watch() to fully complete
+
 	// Create a context with timeout for graceful shutdown
 	waitForShutdown := 30 * time.Second
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), waitForShutdown)
 	defer cancel()
 
+	// shutdown the metrics server
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("Metrics server forced to shutdown", "error", err.Error())
+		}
+	}
+
 	// shutdown the storage
-	logger.Info("Shutting down storage...")
+	logger.Info("Shutting down API storage...")
 	if err := storage.Close(); err != nil {
-		logger.Error("Failed to close storage", "error", err.Error())
+		logger.Error("Failed to close API storage", "error", err.Error())
 	}
 
 	// shutdown the otel tracing
 	if otelShutdown != nil {
-		logger.Info("Shutting down OTEL...")
+		logger.Info("Shutting down API OTEL...")
 		if err := otelShutdown(shutdownCtx); err != nil {
-			logger.Error("Failed to shutdown OTEL", "error", err.Error())
+			logger.Error("Failed to shutdown API OTEL", "error", err.Error())
 		}
 	}
 
 	// shutdown the logger
-	logger.Info("Shutting down server...")
+	logger.Info("Shutting down API server...")
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Error("Server forced to shutdown", "error", err.Error(), "timeout", waitForShutdown)
+		logger.Error("API Server forced to shutdown", "error", err.Error(), "timeout", waitForShutdown)
 		_ = logShutdown() // ignore the error
 	} else {
-		logger.Info("Server shutdown gracefully")
+		logger.Info("API Server shutdown gracefully")
 		_ = logShutdown() // ignore the error
 	}
-}
 
-func startUpFailed(conf *config.Config, err error, msg string, logger *slog.Logger) {
-	termErr := server.SetTerminationMessage(server.GetTerminationFile(conf, logger), fmt.Sprintf("%s: %s", msg, err.Error()), logger)
-	if termErr != nil {
-		logger.Error("Failed to set termination message", "message", msg, "error", termErr.Error())
-		log.Println(termErr.Error())
+	// stop Kubernetes EventBroadcaster goroutines started by the runtime (cluster mode only)
+	if closer, ok := runtime.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			logger.Error("Failed to close runtime", "error", err.Error())
+		}
 	}
-	log.Fatal(err)
 }

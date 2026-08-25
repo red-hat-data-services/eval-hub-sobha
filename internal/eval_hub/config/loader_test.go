@@ -9,24 +9,22 @@ import (
 	"time"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/config"
-	"github.com/eval-hub/eval-hub/internal/eval_hub/validation"
 	"github.com/eval-hub/eval-hub/internal/logging"
+	"github.com/eval-hub/eval-hub/internal/testhelpers"
 	"github.com/eval-hub/eval-hub/pkg/api"
 )
 
 func TestLoadConfig(t *testing.T) {
 	logger := logging.FallbackLogger()
+	version := testhelpers.Version(t)
 
 	t.Run("loading config from tests directory", func(t *testing.T) {
-		serviceConfig, err := config.LoadConfig(logger, "0.3.0", "local", time.Now().Format(time.RFC3339), "../../../tests")
+		serviceConfig, err := config.LoadConfig(logger, version, "local", time.Now().Format(time.RFC3339), "../../../tests")
 		if err != nil {
 			t.Fatalf("Failed to load config: %v", err)
 		}
 		if serviceConfig == nil {
 			t.Fatalf("Service config is nil")
-		}
-		if serviceConfig.Service.ReadyFile != "/tmp/repo-ready" {
-			t.Fatalf("Ready file is not /tmp/repo-ready, got %s", serviceConfig.Service.ReadyFile)
 		}
 		if serviceConfig.Service.TerminationFile != "/tmp/termination-log" {
 			t.Fatalf("Termination file is not /tmp/termination-log, got %s", serviceConfig.Service.TerminationFile)
@@ -34,11 +32,8 @@ func TestLoadConfig(t *testing.T) {
 	})
 
 	t.Run("setting environment variables", func(t *testing.T) {
-		os.Setenv("MLFLOW_TRACKING_URI", "http://localhost:9999")
-		t.Cleanup(func() {
-			os.Unsetenv("MLFLOW_TRACKING_URI")
-		})
-		serviceConfig, err := config.LoadConfig(logger, "0.3.0", "local", time.Now().Format(time.RFC3339), "../../../tests")
+		t.Setenv("MLFLOW_TRACKING_URI", "http://localhost:9999")
+		serviceConfig, err := config.LoadConfig(logger, version, "local", time.Now().Format(time.RFC3339), "../../../tests")
 		if err != nil {
 			t.Fatalf("Failed to load config: %v", err)
 		}
@@ -56,7 +51,6 @@ func TestLoadConfig(t *testing.T) {
 		baseContent := `
 service:
   port: 8080
-  ready_file: "/tmp/repo-ready"
   termination_file: "/tmp/termination-log"
 database:
   driver: sqlite
@@ -79,12 +73,9 @@ database:
 			t.Fatalf("Failed to write operator config: %v", err)
 		}
 
-		os.Setenv("CONFIG_PATH", filepath.Join(operatorDir, "config.yaml"))
-		t.Cleanup(func() {
-			os.Unsetenv("CONFIG_PATH")
-		})
+		t.Setenv("CONFIG_PATH", filepath.Join(operatorDir, "config.yaml"))
 
-		serviceConfig, err := config.LoadConfig(logger, "0.3.0", "local", time.Now().Format(time.RFC3339), baseDir)
+		serviceConfig, err := config.LoadConfig(logger, version, "local", time.Now().Format(time.RFC3339), baseDir)
 		if err != nil {
 			t.Fatalf("Failed to load config: %v", err)
 		}
@@ -105,7 +96,6 @@ database:
 		baseContent := `
 service:
   port: 8080
-  ready_file: "/tmp/repo-ready"
   termination_file: "/tmp/termination-log"
 database:
   driver: sqlite
@@ -131,12 +121,9 @@ secrets:
 			t.Fatalf("Failed to write operator config: %v", err)
 		}
 
-		os.Setenv("CONFIG_PATH", filepath.Join(operatorDir, "config.yaml"))
-		t.Cleanup(func() {
-			os.Unsetenv("CONFIG_PATH")
-		})
+		t.Setenv("CONFIG_PATH", filepath.Join(operatorDir, "config.yaml"))
 
-		serviceConfig, err := config.LoadConfig(logger, "0.3.0", "local", time.Now().Format(time.RFC3339), baseDir)
+		serviceConfig, err := config.LoadConfig(logger, version, "local", time.Now().Format(time.RFC3339), baseDir)
 		if err != nil {
 			t.Fatalf("Failed to load config: %v", err)
 		}
@@ -156,7 +143,6 @@ secrets:
 		baseContent := `
 service:
   port: 8080
-  ready_file: "/tmp/repo-ready"
   termination_file: "/tmp/termination-log"
 secrets:
   dir: /tmp
@@ -182,13 +168,10 @@ secrets:
 			t.Fatalf("Failed to write operator config: %v", err)
 		}
 
-		os.Setenv("CONFIG_PATH", filepath.Join(operatorDir, "config.yaml"))
-		t.Cleanup(func() {
-			os.Unsetenv("CONFIG_PATH")
-		})
+		t.Setenv("CONFIG_PATH", filepath.Join(operatorDir, "config.yaml"))
 
 		// Should NOT fail looking for /tmp/db_password
-		serviceConfig, err := config.LoadConfig(logger, "0.3.0", "local", time.Now().Format(time.RFC3339), baseDir)
+		serviceConfig, err := config.LoadConfig(logger, version, "local", time.Now().Format(time.RFC3339), baseDir)
 		if err != nil {
 			t.Fatalf("Failed to load config: %v", err)
 		}
@@ -199,16 +182,20 @@ secrets:
 
 	t.Run("loading config from secrets directory", func(t *testing.T) {
 		// create a secret and store in /tmp/db_password
-		secret := "mysecret"
+		secret := testPassword()
 		secretPath := "/tmp/db_password"
 		err := os.WriteFile(secretPath, []byte(secret), 0600)
 		if err != nil {
 			t.Fatalf("Failed to create secret: %v", err)
 		}
 		t.Cleanup(func() {
-			os.Remove(secretPath)
+			t.Cleanup(func() {
+				if err := os.Remove(secretPath); err != nil && !os.IsNotExist(err) {
+					t.Errorf("remove test secret: %v", err)
+				}
+			})
 		})
-		serviceConfig, err := config.LoadConfig(logger, "0.3.0", "local", time.Now().Format(time.RFC3339), "../../../tests/secrets")
+		serviceConfig, err := config.LoadConfig(logger, version, "local", time.Now().Format(time.RFC3339), "", "../../../tests/secrets")
 		if err != nil {
 			t.Fatalf("Failed to load config: %v", err)
 		}
@@ -228,15 +215,66 @@ secrets:
 		}
 	})
 
+	t.Run("sidecar ResolvePort called on load", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `
+service:
+  port: 8080
+  termination_file: "/tmp/termination-log"
+database:
+  driver: sqlite
+  url: "file::memory:?mode=memory&cache=shared"
+sidecar:
+  base_url: "http://localhost:9090"
+`
+		if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.LoadConfig(logger, version, "local", time.Now().Format(time.RFC3339), "", dir)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.Sidecar == nil {
+			t.Fatal("expected Sidecar config")
+		}
+		if cfg.Sidecar.Port != 9090 {
+			t.Fatalf("Sidecar.Port = %d, want 9090", cfg.Sidecar.Port)
+		}
+	})
+
+	t.Run("sidecar ResolvePort error propagated", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `
+service:
+  port: 8080
+  termination_file: "/tmp/termination-log"
+database:
+  driver: sqlite
+  url: "file::memory:?mode=memory&cache=shared"
+sidecar:
+  base_url: "http://localhost"
+`
+		if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := config.LoadConfig(logger, version, "local", time.Now().Format(time.RFC3339), "", dir)
+		if err == nil {
+			t.Fatal("expected error for sidecar base_url without port")
+		}
+		if !strings.Contains(err.Error(), "explicit port") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
 	t.Run("loads providers from config dir", func(t *testing.T) {
-		_, err := config.LoadProviderConfigs(logger, validation.NewValidator())
+		_, err := config.LoadProviderConfigs(logger, testhelpers.NewValidator(t))
 		if err != nil {
 			t.Fatalf("LoadProviderConfigs failed: %v", err)
 		}
 	})
 
 	t.Run("loads collections from config dir", func(t *testing.T) {
-		_, err := config.LoadCollectionConfigs(logger, validation.NewValidator())
+		_, err := config.LoadCollectionConfigs(logger, testhelpers.NewValidator(t))
 		if err != nil {
 			t.Fatalf("LoadCollectionConfigs failed: %v", err)
 		}
@@ -255,52 +293,59 @@ func TestRedactedJSON(t *testing.T) {
 	}
 
 	t.Run("redacts password with [redacted]", func(t *testing.T) {
+		password := testPassword()
 		v := outer{
-			Database: inner{Password: "s3cret", Driver: "pgx"},
+			Database: inner{Password: password, Driver: "pgx"},
 			Name:     "test",
 		}
 		result := config.RedactedJSON(v, []string{"database.password"})
-		if !contains(result, `"password":"[redacted]"`) {
+		if strings.Contains(result, password) {
+			t.Fatalf("Expected password %q to be redacted, got %s", password, result)
+		}
+		if !strings.Contains(result, `"password":"[redacted]"`) {
 			t.Fatalf("Expected password to be [redacted], got %s", result)
 		}
-		if !contains(result, `"name":"test"`) {
+		if !strings.Contains(result, `"name":"test"`) {
 			t.Fatalf("Expected name to be preserved, got %s", result)
 		}
 	})
 
 	t.Run("sanitises URL by stripping password", func(t *testing.T) {
+		password := testPassword()
 		v := outer{
 			Database: inner{
-				URL:    "postgres://user:p4ss@db-host:5432/evalhub",
+				URL:    fmt.Sprintf("postgres://user:%s@db-host:5432/evalhub", password),
 				Driver: "pgx",
 			},
 		}
 		result := config.RedactedJSON(v, []string{"database.url"})
-		if contains(result, "p4ss") {
+		if strings.Contains(result, password) {
 			t.Fatalf("Password should be stripped from URL, got %s", result)
 		}
-		if !contains(result, "user@db-host:5432") {
+		if !strings.Contains(result, "user@db-host:5432") {
 			t.Fatalf("Expected sanitised URL with user and host, got %s", result)
 		}
 	})
 
 	t.Run("no redacted fields returns full JSON", func(t *testing.T) {
+		password := testPassword()
 		v := outer{
-			Database: inner{Password: "s3cret"},
+			Database: inner{Password: password},
 			Name:     "test",
 		}
 		result := config.RedactedJSON(v, nil)
-		if !contains(result, "s3cret") {
+		if !strings.Contains(result, password) {
 			t.Fatalf("Expected unredacted output, got %s", result)
 		}
 	})
 
 	t.Run("non-existent field path is a no-op", func(t *testing.T) {
+		password := testPassword()
 		v := outer{
-			Database: inner{Password: "s3cret"},
+			Database: inner{Password: password},
 		}
 		result := config.RedactedJSON(v, []string{"database.missing"})
-		if !contains(result, "s3cret") {
+		if !strings.Contains(result, password) {
 			t.Fatalf("Expected password to be untouched, got %s", result)
 		}
 	})
@@ -312,10 +357,12 @@ func TestLoadProviderConfigs(t *testing.T) {
 	t.Run("loads providers from explicit config dir", func(t *testing.T) {
 		dir := t.TempDir()
 		provDir := filepath.Join(dir, "providers")
-		os.MkdirAll(provDir, 0755)
+		if err := os.MkdirAll(provDir, 0755); err != nil {
+			t.Fatalf("MkdirAll providers: %v", err)
+		}
 		writeProviderYAML(t, provDir, "alpha", "Alpha Provider")
 
-		providers, err := config.LoadProviderConfigs(logger, validation.NewValidator(), dir)
+		providers, err := config.LoadProviderConfigs(logger, testhelpers.NewValidator(t), dir)
 		if err != nil {
 			t.Fatalf("LoadProviderConfigs failed: %v", err)
 		}
@@ -330,12 +377,14 @@ func TestLoadProviderConfigs(t *testing.T) {
 	t.Run("loads multiple providers from explicit dir", func(t *testing.T) {
 		dir := t.TempDir()
 		provDir := filepath.Join(dir, "providers")
-		os.MkdirAll(provDir, 0755)
+		if err := os.MkdirAll(provDir, 0755); err != nil {
+			t.Fatalf("MkdirAll providers: %v", err)
+		}
 		writeProviderYAML(t, provDir, "alpha", "Alpha")
 		writeProviderYAML(t, provDir, "beta", "Beta")
 		writeProviderYAML(t, provDir, "gamma", "Gamma")
 
-		providers, err := config.LoadProviderConfigs(logger, validation.NewValidator(), dir)
+		providers, err := config.LoadProviderConfigs(logger, testhelpers.NewValidator(t), dir)
 		if err != nil {
 			t.Fatalf("LoadProviderConfigs failed: %v", err)
 		}
@@ -347,11 +396,15 @@ func TestLoadProviderConfigs(t *testing.T) {
 	t.Run("fail providers with missing id", func(t *testing.T) {
 		dir := t.TempDir()
 		provDir := filepath.Join(dir, "providers")
-		os.MkdirAll(provDir, 0755)
+		if err := os.MkdirAll(provDir, 0755); err != nil {
+			t.Fatalf("MkdirAll providers: %v", err)
+		}
 		content := "name: No ID Provider\ndescription: missing id field\n"
-		os.WriteFile(filepath.Join(provDir, "noid.yaml"), []byte(content), 0600)
+		if err := os.WriteFile(filepath.Join(provDir, "noid.yaml"), []byte(content), 0600); err != nil {
+			t.Fatalf("Failed to write noid.yaml: %v", err)
+		}
 
-		providers, err := config.LoadProviderConfigs(logger, validation.NewValidator(), dir)
+		providers, err := config.LoadProviderConfigs(logger, testhelpers.NewValidator(t), dir)
 		if err == nil {
 			t.Fatalf("LoadProviderConfigs did not fail when expecting an error for missing id")
 		}
@@ -363,12 +416,18 @@ func TestLoadProviderConfigs(t *testing.T) {
 	t.Run("ignores non-yaml files", func(t *testing.T) {
 		dir := t.TempDir()
 		provDir := filepath.Join(dir, "providers")
-		os.MkdirAll(provDir, 0755)
+		if err := os.MkdirAll(provDir, 0755); err != nil {
+			t.Fatalf("MkdirAll providers: %v", err)
+		}
 		writeProviderYAML(t, provDir, "alpha", "Alpha")
-		os.WriteFile(filepath.Join(provDir, "readme.txt"), []byte("ignore me"), 0600)
-		os.MkdirAll(filepath.Join(provDir, "subdir"), 0755)
+		if err := os.WriteFile(filepath.Join(provDir, "readme.txt"), []byte("ignore me"), 0600); err != nil {
+			t.Fatalf("Failed to write readme.txt: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(provDir, "subdir"), 0755); err != nil {
+			t.Fatalf("MkdirAll subdir: %v", err)
+		}
 
-		providers, err := config.LoadProviderConfigs(logger, validation.NewValidator(), dir)
+		providers, err := config.LoadProviderConfigs(logger, testhelpers.NewValidator(t), dir)
 		if err != nil {
 			t.Fatalf("LoadProviderConfigs failed: %v", err)
 		}
@@ -380,7 +439,7 @@ func TestLoadProviderConfigs(t *testing.T) {
 	t.Run("returns empty map when providers dir missing", func(t *testing.T) {
 		dir := t.TempDir() // no "providers" subdir
 
-		providers, err := config.LoadProviderConfigs(logger, validation.NewValidator(), dir)
+		providers, err := config.LoadProviderConfigs(logger, testhelpers.NewValidator(t), dir)
 		if err != nil {
 			t.Fatalf("LoadProviderConfigs failed: %v", err)
 		}
@@ -390,7 +449,7 @@ func TestLoadProviderConfigs(t *testing.T) {
 	})
 
 	t.Run("falls back to default lookup paths when no explicit dir", func(t *testing.T) {
-		providers, err := config.LoadProviderConfigs(logger, validation.NewValidator(), "")
+		providers, err := config.LoadProviderConfigs(logger, testhelpers.NewValidator(t), "")
 		if err != nil {
 			t.Fatalf("LoadProviderConfigs failed: %v", err)
 		}
@@ -403,7 +462,9 @@ func TestLoadProviderConfigs(t *testing.T) {
 	t.Run("provider fields are correctly parsed", func(t *testing.T) {
 		dir := t.TempDir()
 		provDir := filepath.Join(dir, "providers")
-		os.MkdirAll(provDir, 0755)
+		if err := os.MkdirAll(provDir, 0755); err != nil {
+			t.Fatalf("MkdirAll providers: %v", err)
+		}
 		content := `id: mytest
 name: My Test Provider
 description: A test provider for unit testing
@@ -414,9 +475,11 @@ benchmarks:
     description: First benchmark
     category: safety
 `
-		os.WriteFile(filepath.Join(provDir, "mytest.yaml"), []byte(content), 0600)
+		if err := os.WriteFile(filepath.Join(provDir, "mytest.yaml"), []byte(content), 0600); err != nil {
+			t.Fatalf("Failed to write mytest.yaml: %v", err)
+		}
 
-		providers, err := config.LoadProviderConfigs(logger, validation.NewValidator(), dir)
+		providers, err := config.LoadProviderConfigs(logger, testhelpers.NewValidator(t), dir)
 		if err != nil {
 			t.Fatalf("LoadProviderConfigs failed: %v", err)
 		}
@@ -455,6 +518,6 @@ func providerIDs(providers map[string]api.ProviderResource) []string {
 	return ids
 }
 
-func contains(s, substr string) bool {
-	return strings.Contains(s, substr)
+func testPassword() string {
+	return fmt.Sprintf("pw-%d", time.Now().UnixNano())
 }

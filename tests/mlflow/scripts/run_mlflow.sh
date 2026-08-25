@@ -5,19 +5,75 @@
 
 set -euo pipefail
 
-mkdir -p bin
-
-# Default values
-HOST=${MLFLOW_HOST:-"127.0.0.1"}
-PORT=${MLFLOW_PORT:-"5000"}
-BACKEND_URI=${MLFLOW_BACKEND_STORE_URI:-"sqlite:///bin/mlflow.db"}
-DEFAULT_ARTIFACT_ROOT=${MLFLOW_DEFAULT_ARTIFACT_ROOT:-"./bin/mlruns"}
-
 # Colors for output
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MLFLOW_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${MLFLOW_DIR}"
+
+VENV_DIR="${VENV_DIR:-.venv}"
+if [ -d "${VENV_DIR}/bin" ]; then
+    export PATH="${MLFLOW_DIR}/${VENV_DIR}/bin:${PATH}"
+fi
+
+mkdir -p bin
+
+# Default values
+HOST=${MLFLOW_HOST:-"127.0.0.1"}
+PORT=${MLFLOW_PORT:-"5000"}
+BACKEND_URI=${MLFLOW_BACKEND_STORE_URI:-"sqlite:///bin/mlflow_${PORT}.db"}
+DEFAULT_ARTIFACT_ROOT=${MLFLOW_DEFAULT_ARTIFACT_ROOT:-"./bin/mlruns_${PORT}"}
+# Proxied uploads (/api/2.0/mlflow-artifacts) are stored here when --serve-artifacts is on (default).
+ARTIFACTS_DESTINATION=${MLFLOW_ARTIFACTS_DESTINATION:-"./bin/mlartifacts_${PORT}"}
+MLFLOW_LOG_FILE=${MLFLOW_LOG_FILE:-"bin/mlflow_${PORT}.log"}
+PID_FILE="bin/mlflow_${PORT}.pid"
+ENABLE_WORKSPACES=""
+if [[ "${MLFLOW_ENABLE_WORKSPACES:-false}" == "true" ]]; then
+    ENABLE_WORKSPACES="--enable-workspaces"
+fi
+
+# True for filesystem paths; false for remote/proxy URIs (s3://, mlflow-artifacts:/, …).
+is_local_path() {
+    case "$1" in
+        *://*|*:/*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Wipe only this instance's store/artifacts so other port-specific servers stay intact.
+# Never rm -rf remote artifact URIs.
+if [[ "${BACKEND_URI}" == sqlite://* ]]; then
+    DB_PATH="${BACKEND_URI#sqlite:///}"
+    rm -f "${DB_PATH}"
+fi
+if is_local_path "${DEFAULT_ARTIFACT_ROOT}"; then
+    rm -rf "${DEFAULT_ARTIFACT_ROOT}"
+fi
+if is_local_path "${ARTIFACTS_DESTINATION}"; then
+    rm -rf "${ARTIFACTS_DESTINATION}"
+else
+    echo -e "${YELLOW}⚠️  Skipping wipe of non-local artifacts destination: ${ARTIFACTS_DESTINATION}${NC}"
+fi
+echo -e "${GREEN}✅ Wiped out mlflow db and local artifact directories for port ${PORT}${NC}"
+
+log_to_file() {
+    printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "${MLFLOW_LOG_FILE}"
+}
+
+show_log_tail() {
+    local lines="${1:-40}"
+    if [ ! -f "${MLFLOW_LOG_FILE}" ]; then
+        echo -e "${YELLOW}⚠️  Log file not found: ${MLFLOW_LOG_FILE}${NC}"
+        return
+    fi
+    echo -e "${YELLOW}--- Last ${lines} lines of ${MLFLOW_LOG_FILE} ---${NC}"
+    tail -n "${lines}" "${MLFLOW_LOG_FILE}" || true
+    echo -e "${YELLOW}--- End of log tail ---${NC}"
+}
 
 echo -e "${BLUE}🚀 Starting MLflow server...${NC}"
 echo ""
@@ -26,19 +82,26 @@ echo -e "  ${YELLOW}Host:${NC} $HOST"
 echo -e "  ${YELLOW}Port:${NC} $PORT"
 echo -e "  ${YELLOW}Backend Store URI:${NC} $BACKEND_URI"
 echo -e "  ${YELLOW}Default Artifact Root:${NC} $DEFAULT_ARTIFACT_ROOT"
+echo -e "  ${YELLOW}Artifacts Destination:${NC} $ARTIFACTS_DESTINATION"
 echo ""
 
-# Check if MLflow is installed
+# Check if MLflow is installed in the venv (or on PATH)
 if ! command -v mlflow &> /dev/null; then
-    echo -e "${YELLOW}⚠️  MLflow not found. Installing...${NC}"
-    ./scripts/download_mlflow.sh
-    echo ""
+    echo -e "${YELLOW}⚠️  MLflow not found. Run 'make install-mlflow' first.${NC}"
+    if [ ! -x "${VENV_DIR}/bin/python" ]; then
+        echo -e "${YELLOW}   Hint: make init-python && make install-mlflow${NC}"
+    fi
+    exit 1
 fi
 
-# Create artifact root directory if it doesn't exist
-if [ ! -d "$DEFAULT_ARTIFACT_ROOT" ]; then
+# Create local artifact directories if they don't exist (skip remote URIs).
+if is_local_path "$DEFAULT_ARTIFACT_ROOT" && [ ! -d "$DEFAULT_ARTIFACT_ROOT" ]; then
     echo -e "${YELLOW}📁 Creating artifact root directory: $DEFAULT_ARTIFACT_ROOT${NC}"
     mkdir -p "$DEFAULT_ARTIFACT_ROOT"
+fi
+if is_local_path "$ARTIFACTS_DESTINATION" && [ ! -d "$ARTIFACTS_DESTINATION" ]; then
+    echo -e "${YELLOW}📁 Creating artifacts destination directory: $ARTIFACTS_DESTINATION${NC}"
+    mkdir -p "$ARTIFACTS_DESTINATION"
 fi
 
 # Create backend database directory if using SQLite
@@ -51,21 +114,45 @@ if [[ "$BACKEND_URI" == sqlite://* ]]; then
     fi
 fi
 
+LOG_DIR=$(dirname "${MLFLOW_LOG_FILE}")
+if [ "$LOG_DIR" != "." ] && [ ! -d "$LOG_DIR" ]; then
+    echo -e "${YELLOW}📁 Creating log directory: $LOG_DIR${NC}"
+    mkdir -p "$LOG_DIR"
+fi
+
 echo -e "${GREEN}✅ Starting MLflow server...${NC}"
 MLFLOW_VERSION=$(mlflow --version 2>/dev/null | head -n 1)
 echo -e "${BLUE}📍 MLflow version: ${MLFLOW_VERSION}${NC}"
-echo -e "${BLUE}📍 Server will be available at: http://$HOST:$PORT${NC}"
+echo -e "${BLUE}📍 Server will be available at: http://$HOST:$PORT${NC} with options: ${ENABLE_WORKSPACES}"
+echo -e "${BLUE}📍 Server logs: ${MLFLOW_LOG_FILE}${NC}"
 echo -e "${YELLOW}💡 Press Ctrl+C to stop the server${NC}"
 echo ""
 
-# Start MLflow server in background
+: > "${MLFLOW_LOG_FILE}"
+log_to_file "Starting MLflow server"
+log_to_file "Version: ${MLFLOW_VERSION}"
+log_to_file "Host: ${HOST}"
+log_to_file "Port: ${PORT}"
+log_to_file "Backend store URI: ${BACKEND_URI}"
+log_to_file "Default artifact root: ${DEFAULT_ARTIFACT_ROOT}"
+log_to_file "Artifacts destination: ${ARTIFACTS_DESTINATION}"
+log_to_file "Enable workspaces: ${MLFLOW_ENABLE_WORKSPACES:-false}"
+log_to_file "Command: mlflow server --host ${HOST} --port ${PORT} ${ENABLE_WORKSPACES} --backend-store-uri ${BACKEND_URI} --default-artifact-root ${DEFAULT_ARTIFACT_ROOT} --artifacts-destination ${ARTIFACTS_DESTINATION}"
+
+# Log to file only — do not write server output to stdout. Background processes that
+# keep stdout open will cause "make start-mlflow" (and go test exec) to hang waiting
+# for EOF on the pipe.
 mlflow server \
     --host "$HOST" \
     --port "$PORT" \
+    ${ENABLE_WORKSPACES} \
     --backend-store-uri "$BACKEND_URI" \
-    --default-artifact-root "$DEFAULT_ARTIFACT_ROOT" | tee bin/mlflow.log &
+    --default-artifact-root "$DEFAULT_ARTIFACT_ROOT" \
+    --artifacts-destination "$ARTIFACTS_DESTINATION" \
+    >> "${MLFLOW_LOG_FILE}" 2>&1 &
 
 MLFLOW_PID=$!
+echo "${MLFLOW_PID}" > "${PID_FILE}"
 
 # Function to check if server is ready
 wait_for_server() {
@@ -80,6 +167,7 @@ wait_for_server() {
         # Check if process is still running
         if ! kill -0 "$MLFLOW_PID" 2>/dev/null; then
             echo -e "${RED}❌ MLflow server process died unexpectedly${NC}"
+            show_log_tail
             return 1
         fi
 
@@ -113,19 +201,19 @@ wait_for_server() {
 
     echo -e "${RED}❌ Timeout: Server did not become ready within 20 seconds${NC}"
     echo -e "${YELLOW}⚠️  Server process (PID: $MLFLOW_PID) may still be starting...${NC}"
+    show_log_tail
     return 1
 }
 
 # Wait for server to be ready
 RED='\033[0;31m'
 if wait_for_server; then
-    # Server is ready - if running in background mode, exit successfully
-    # The server will continue running in the background
     echo "Server is ready"
     echo "export MLFLOW_TRACKING_URI=http://$HOST:$PORT"
-    # exit 0
+    echo "Server logs: ${MLFLOW_LOG_FILE}"
+    exit 0
 else
-    # Server didn't start properly - try to clean up
-    ./scripts/stop_mlflow.sh || true
+    # Server didn't start properly - try to clean up this port only
+    MLFLOW_PORT="${PORT}" ./scripts/stop_mlflow.sh || true
     exit 1
 fi

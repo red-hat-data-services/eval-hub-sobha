@@ -2,6 +2,8 @@ package logging
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"runtime"
@@ -32,8 +34,7 @@ type ShutdownFunc func() error
 //   - *slog.Logger: A structured logger instance that can be used throughout the application
 //   - error: An error if the logger could not be initialized
 func NewLogger() (*slog.Logger, ShutdownFunc, error) {
-	var logConfig zap.Config
-	logConfig = zap.NewProductionConfig()
+	logConfig := zap.NewProductionConfig()
 	logConfig.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
 	if level := parseLogLevel(os.Getenv(envLogLevel)); level != nil {
 		logConfig.Level = zap.NewAtomicLevelAt(*level)
@@ -121,6 +122,26 @@ func LogRequestFailed(ctx *executioncontext.ExecutionContext, code int, errorMes
 	LogWithCallerSkip(ctx.Ctx, ctx.Logger, slog.LevelInfo, skipCount, "Request failed", "error", errorMessage, "code", code, "duration", time.Since(ctx.StartedAt))
 }
 
-func LogRequestSuccess(ctx *executioncontext.ExecutionContext, code int, response any) {
-	LogWithCallerSkip(ctx.Ctx, ctx.Logger, slog.LevelInfo, 3, "Request successful", "code", code, "duration", time.Since(ctx.StartedAt))
+func LogRequestSuccess(ctx *executioncontext.ExecutionContext, code int, _ any, arguments ...any) {
+	LogWithCallerSkip(ctx.Ctx, ctx.Logger, slog.LevelInfo, 3, "Request successful", append([]any{"code", code, "duration", time.Since(ctx.StartedAt)}, arguments...)...)
+}
+
+func AsPrettyJSON(s any, mask ...string) string {
+	ns, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return fmt.Sprintf("%v", s)
+	}
+	if len(mask) > 0 {
+		obj := make(map[string]any)
+		err = json.Unmarshal(ns, &obj)
+		if err != nil {
+			// Masking requested but structure doesn't support it - return safe fallback
+			return "[masking failed: unsupported structure]"
+		}
+		for _, m := range mask {
+			obj[m] = "*************"
+		}
+		return AsPrettyJSON(obj)
+	}
+	return string(ns)
 }

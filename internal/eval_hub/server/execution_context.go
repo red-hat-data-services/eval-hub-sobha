@@ -2,32 +2,32 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 
 	"github.com/eval-hub/eval-hub/internal/eval_hub/abstractions"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/constants"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/executioncontext"
-	"github.com/eval-hub/eval-hub/internal/eval_hub/http_wrappers"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/httpwrappers"
 	"github.com/eval-hub/eval-hub/internal/eval_hub/messages"
+	"github.com/eval-hub/eval-hub/internal/eval_hub/serviceerrors"
 	"github.com/eval-hub/eval-hub/internal/logging"
 	"github.com/eval-hub/eval-hub/pkg/api"
 )
 
 const (
-	TRANSACTION_ID_HEADER = "X-Global-Transaction-Id"
-	USER_HEADER           = "X-User"
-	TENANT_HEADER         = "X-Tenant"
+	TransactionIDHeader = "X-Global-Transaction-Id"
+	UserHeader          = "X-User"
+	TenantHeader        = "X-Tenant"
 )
 
 // newExecutionContext creates a new ExecutionContext with default values. This function
 // is called at the route level before invoking evaluation-related handlers to set up
 // request-scoped context.
 //
-// The function automatically:
-//   - Enhances the logger with request-specific fields via logging.LoggerWithRequest
-//   - Sets default timeout (60 minutes) and retry attempts (3)
-//   - Initializes an empty metadata map
+// Identity headers: in cluster mode kube-rbac-proxy sets X-Tenant and X-User (required).
+// Local mode (--local) does not require these headers.
 //
 // This enables automatic request ID tracking (from X-Global-Transaction-Id header or
 // auto-generated UUID) and structured logging with consistent request metadata.
@@ -42,15 +42,15 @@ func (s *Server) newExecutionContext(r *http.Request) *executioncontext.Executio
 	// Enhance logger with request-specific fields
 	requestID, enhancedLogger := s.loggerWithRequest(r)
 
-	user := r.Header.Get(USER_HEADER)
-	tenant := r.Header.Get(TENANT_HEADER)
+	user := r.Header.Get(UserHeader)
+	tenant := r.Header.Get(TenantHeader)
 
 	// add the tenant and user to the logger
 	if tenant != "" {
-		enhancedLogger = enhancedLogger.With(constants.LOG_TENANT, tenant)
+		enhancedLogger = enhancedLogger.With(constants.LogTenant, tenant)
 	}
 	if user != "" {
-		enhancedLogger = enhancedLogger.With(constants.LOG_USER, user)
+		enhancedLogger = enhancedLogger.With(constants.LogUser, user)
 	}
 
 	// Use r.Context() so OTEL trace context (and the HTTP span from otelhttp) propagates
@@ -60,7 +60,6 @@ func (s *Server) newExecutionContext(r *http.Request) *executioncontext.Executio
 		r.Context(),
 		requestID,
 		enhancedLogger,
-		3,
 		api.User(user),
 		api.Tenant(tenant))
 }
@@ -70,7 +69,12 @@ type ReqWrapper struct {
 	Request *http.Request
 }
 
-func NewRequestWrapper(req *http.Request) http_wrappers.RequestWrapper {
+// NewRequestWrapper wraps the request. When maxBodyBytes is >= 0, the body is limited with
+// [http.MaxBytesReader]. Pass -1 for maxBodyBytes to disable the limit.
+func NewRequestWrapper(w http.ResponseWriter, req *http.Request, maxBodyBytes int64) httpwrappers.RequestWrapper {
+	if maxBodyBytes >= 0 {
+		req.Body = http.MaxBytesReader(w, req.Body, maxBodyBytes)
+	}
 	return &ReqWrapper{
 		Request: req,
 	}
@@ -103,6 +107,10 @@ func (r *ReqWrapper) Header(key string) string {
 func (r *ReqWrapper) BodyAsBytes() ([]byte, error) {
 	bodyBytes, err := io.ReadAll(r.Request.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, serviceerrors.NewServiceError(messages.RequestBodyTooLarge, "Limit", maxErr.Limit)
+		}
 		return nil, err
 	}
 
@@ -141,10 +149,10 @@ func (r RespWrapper) Write(buf []byte) (int, error) {
 	return r.Response.Write(buf)
 }
 
-func (r RespWrapper) WriteJSON(v any, code int) {
+func (r RespWrapper) WriteJSON(v any, code int, arguments ...any) {
 	r.SetHeader("Content-Type", "application/json")
 	if r.ctx.RequestID != "" {
-		r.SetHeader(TRANSACTION_ID_HEADER, r.ctx.RequestID)
+		r.SetHeader(TransactionIDHeader, r.ctx.RequestID)
 	}
 	r.SetStatusCode(code)
 
@@ -155,32 +163,34 @@ func (r RespWrapper) WriteJSON(v any, code int) {
 			return
 		}
 	}
-	logging.LogRequestSuccess(r.ctx, code, v)
+	// Copy variadic args before re-expansion so key/value pairs are not dropped when
+	// forwarding ...any into LogRequestSuccess (see handlers TestHandleListEvaluations_WriteJSON_logsExtraArgs).
+	logging.LogRequestSuccess(r.ctx, code, v, append([]any(nil), arguments...)...)
 }
 
 func (r RespWrapper) SetStatusCode(code int) {
 	r.Response.WriteHeader(code)
 }
 
-func (r RespWrapper) errorWithMessageCode(requestId string, messageCode *messages.MessageCode, messageParams ...any) {
+func (r RespWrapper) errorWithMessageCode(requestID string, messageCode *messages.MessageCode, messageParams ...any) {
 	msg := messages.GetErrorMessage(messageCode, messageParams...)
 
 	r.DeleteHeader("Content-Length")
 
 	r.SetHeader("X-Content-Type-Options", "nosniff")
-	r.WriteJSON(api.Error{Message: msg, MessageCode: messageCode.GetCode(), Trace: requestId}, messageCode.GetStatusCode())
+	r.WriteJSON(api.Error{Message: msg, MessageCode: messageCode.GetCode(), Trace: requestID}, messageCode.GetStatusCode())
 
 	logging.LogRequestFailed(r.ctx, messageCode.GetStatusCode(), msg, 2)
 }
 
-func (r RespWrapper) ErrorWithMessageCode(requestId string, messageCode *messages.MessageCode, messageParams ...any) {
-	r.errorWithMessageCode(requestId, messageCode, messageParams...)
+func (r RespWrapper) ErrorWithMessageCode(requestID string, messageCode *messages.MessageCode, messageParams ...any) {
+	r.errorWithMessageCode(requestID, messageCode, messageParams...)
 }
 
-func (r RespWrapper) Error(err error, requestId string) {
+func (r RespWrapper) Error(err error, requestID string) {
 	if e, ok := err.(abstractions.ServiceError); ok {
-		r.errorWithMessageCode(requestId, e.MessageCode(), e.MessageParams()...)
+		r.errorWithMessageCode(requestID, e.MessageCode(), e.MessageParams()...)
 		return
 	}
-	r.errorWithMessageCode(requestId, messages.UnknownError, "Error", err.Error())
+	r.errorWithMessageCode(requestID, messages.UnknownError, "Error", err.Error())
 }
